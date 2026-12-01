@@ -72,8 +72,17 @@ for spec in "$@"; do
         match:
             macaddress: "$mac"
         addresses: [10.0.$subnet.$host/24]
-        mtu: 1500   
+        mtu: 1500
 EOF
+    # Non-router hosts (not .1) reach the other test network through the router
+    if [ "$host" != 1 ]; then
+        other=$((3 - subnet))
+        cat >> "$vm_dir/network-config" <<EOF
+        routes:
+            - to: 10.0.$other.0/24
+              via: 10.0.$subnet.1
+EOF
+    fi
 done
 
 # cloud-init seed: an ISO labelled "cidata" (NoCloud)
