@@ -40,11 +40,48 @@ ssh_authorized_keys:
     - $pubkey
 EOF
 
+# Admin NIC: DHCP on "default", random MAC prefixed 52:54:00:ad
+admin_mac="$(printf '52:54:00:ad:%02x:%02x' \
+    $((RANDOM % 256)) $((RANDOM % 256)))"
+net_args=(--network "network=default,model=virtio,mac=$admin_mac")
+
+cat > "$vm_dir/network-config" <<EOF
+version: 2
+ethernets:
+    admin:
+        match:
+            macaddress: "$admin_mac"
+        dhcp4: true
+EOF
+
+# Test NICs: fixed MAC and static IP, one per NET:HOST
+# e.g. qg-net-a:10 -> 52:54:00:0a:00:0a, 10.0.1.10/24
+for spec in "$@"; do
+    net="${spec%%:*}"
+    host="${spec##*:}"
+    letter="${net##*-}"
+    case "$letter" in
+        a) subnet=1 ;;
+        b) subnet=2 ;;
+        *) echo "unknown test network: $net" >&2; exit 1 ;;
+    esac
+    mac="$(printf '52:54:00:0%s:00:%02x' "$letter" "$host")"
+    net_args+=(--network "network=$net,model=virtio,mac=$mac")
+    cat >> "$vm_dir/network-config" <<EOF
+    $net:
+        match:
+            macaddress: "$mac"
+        addresses: [10.0.$subnet.$host/24]
+        mtu: 1500   
+EOF
+done
+
 # cloud-init seed: an ISO labelled "cidata" (NoCloud)
 seed="$vm_dir/seed.iso"
 xorriso -as mkisofs -quiet -output "$seed" \
     -volid cidata -joliet -rock \
-    "$vm_dir/user-data" "$vm_dir/meta-data"
+    "$vm_dir/user-data" "$vm_dir/meta-data" \
+    "$vm_dir/network-config"
 
 # Upload it into the pool so that QEMU can read it
 seed_vol="qg-$name-seed.iso"
@@ -52,15 +89,6 @@ virsh_sys vol-create-as "$POOL" "$seed_vol" \
     "$(stat -c %s "$seed")" --format raw
 virsh_sys vol-upload "$seed_vol" "$seed" --pool "$POOL"
 
-# One test NIC per NET:HOST argument, with a fixed MAC
-# e.g. qg-net-a:10 -> 52:54:00:0a:00:0a
-net_args=()
-for spec in "$@"; do
-    net="${spec%%:*}"
-    host="${spec##*:}"
-    mac="$(printf '52:54:00:0%s:00:%02x' "${net##*-}" "$host")"
-    net_args+=(--network "network=$net,model=virtio,mac=$mac")
-done
 
 # Define and boot the VM: admin NIC on "default", then test NICs
 virt-install --connect qemu:///system \
@@ -71,7 +99,6 @@ virt-install --connect qemu:///system \
     --import \
     --disk vol="$POOL/qg-$name.qcow2",bus=virtio \
     --disk vol="$POOL/$seed_vol",device=cdrom \
-    --network network=default,model=virtio \
     "${net_args[@]}" \
     --graphics none \
     --noautoconsole
