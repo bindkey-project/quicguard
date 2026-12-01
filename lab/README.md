@@ -31,15 +31,23 @@ The `main` branch is the single source of truth. The Mac pulls its own configura
 
 ```
 lab/
-└── ansible/
-    ├── ansible.cfg
-    ├── inventory.yml        # hosts (addresses live in host_vars/, ignored by Git)
-    ├── site.yml             # the single playbook: applies every role to group "lab"
-    └── roles/
-        ├── base/            # dnf kernel exclusion, kernel.panic=10, SSH key-only, no dnf-makecache
-        ├── libvirt/         # virtualization packages, modular libvirt daemons, test networks
-        ├── gitops/          # ansible-pull service + timer
-        └── runner/          # gh-runner user, GitHub Actions runner, systemd unit, CI lock
+├── ansible/
+│   ├── ansible.cfg
+│   ├── inventory.yml        # hosts (addresses live in host_vars/, ignored by Git)
+│   ├── site.yml             # the single playbook: applies every role to group "lab"
+│   └── roles/
+│       ├── base/            # dnf kernel exclusion, kernel.panic=10, SSH key-only, no dnf-makecache
+│       ├── libvirt/         # virtualization packages, modular libvirt daemons, test networks
+│       ├── vm_image/        # xorriso, qg-images pool, pinned Fedora Cloud base image
+│       ├── gitops/          # ansible-pull service + timer
+│       └── runner/          # gh-runner user, GitHub Actions runner, systemd unit, CI lock
+└── vm/                      # test VM scripts, run by CI jobs (see "Test VMs")
+    ├── up.sh
+    ├── down.sh
+    ├── ssh.sh
+    ├── wait-ssh.sh
+    ├── topo-up.sh
+    └── topo-down.sh
 ```
 
 ### Roles
@@ -48,6 +56,7 @@ lab/
 |---|---|
 | `base` | `excludepkgs=kernel*` in `dnf.conf`; `kernel.panic=10` (reboot 10 s after a panic); SSH password authentication disabled; `dnf-makecache.timer` disabled |
 | `libvirt` | The `@virtualization` group and `python3-lxml`. It switches from the monolithic `libvirtd` to the modular daemons (`virtqemud`, `virtnetworkd`, `virtstoraged`) and defines the isolated test networks |
+| `vm_image` | `xorriso`, the `qg-images` libvirt pool (`/var/lib/libvirt/images/qg`) and the pinned Fedora Cloud base image, checked by SHA-256 |
 | `gitops` | `git`, `ansible`, `qg-gitops.service` (runs `ansible-pull` on `main`) and `qg-gitops.timer` (every 15 min) |
 | `runner` | The `gh-runner` system user (groups `libvirt` and `kvm`, no sudo). It installs a pinned runner version with a checksum, registers it once, and manages `qg-runner.service` and the `/run/qg-lab` lock directory |
 
@@ -60,6 +69,59 @@ lab/
 | `qg-net-b` | `qg-br-b` | Isolated: router ↔ server |
 
 The isolated networks have no `<forward>` and no `<ip>`. They have no route outside, and the host has no address on them. Their MTU is 9000, so each VM can test with 1500 or 9000.
+
+## Test VMs
+
+Test VMs are short-lived: a CI job creates them, uses them and destroys them. Ansible only manages what is permanent (the pool and the base image), and the scripts in `lab/vm/` manage the VMs.
+
+### Topology
+
+```
+         qg-net-a (10.0.1.0/24)          qg-net-b (10.0.2.0/24)
+client ───────────────────────── router ───────────────────────── server
+10.0.1.10                10.0.1.1    10.0.2.1                10.0.2.10
+
+Each VM also has an admin NIC on "default" (DHCP), used for SSH.
+```
+
+`topo-up.sh` creates it, and `topo-down.sh` destroys it:
+
+```bash
+up.sh client qg-net-a:10
+up.sh router qg-net-a:1 qg-net-b:1
+up.sh server qg-net-b:10
+```
+
+The three VMs boot in parallel. The script then waits until each one answers over SSH.
+
+### Scripts
+
+| Script | What it does |
+|---|---|
+| `up.sh NAME [NET:HOST]...` | Creates a copy-on-write overlay `qg-NAME.qcow2` on the base image and writes the cloud-init `meta-data`, `user-data` and `network-config`. It uploads the seed ISO (`cidata` label) into the pool and boots `qg-NAME` with `virt-install --import`: one admin NIC, plus one test NIC per `NET:HOST` |
+| `down.sh NAME` | Powers off and undefines `qg-NAME`, then deletes its two volumes. It never touches the base image and is safe to run twice |
+| `ssh.sh NAME CMD...` | Finds the VM's IP on `default` (`virsh domifaddr`) and runs a command as user `fedora` |
+| `wait-ssh.sh NAME` | Retries `ssh.sh` for about 3 minutes until the VM answers |
+| `topo-up.sh` / `topo-down.sh` | Create or destroy the client, router and server topology. `topo-down.sh` is safe to run twice |
+
+### Addressing conventions
+
+Inside a VM, NIC names (`enp1s0`, `enp2s0`…) depend on PCI order. The test NICs are therefore identified by a fixed MAC, and cloud-init `network-config` (v2) matches each NIC by its MAC.
+
+| NIC | MAC | IP |
+|---|---|---|
+| Admin, on `default` | `52:54:00:ad:xx:xx` (random) | DHCP |
+| `qg-net-a:HOST` | `52:54:00:0a:00:HH` (`HH` = `HOST` in hex) | `10.0.1.HOST/24` |
+| `qg-net-b:HOST` | `52:54:00:0b:00:HH` | `10.0.2.HOST/24` |
+
+- **The router is always host `.1`.** Every other host gets a route to the other test network through `.1`. A VM with a `.1` NIC gets `net.ipv4.ip_forward=1` (cloud-init `runcmd`).
+- Test NICs use MTU 1500 by default. The bridges allow 9000, so jumbo frames can be enabled for benchmarks.
+- MACs are quoted in the generated YAML, because an unquoted value such as `52:54:00:00:00:01` can be parsed as a base-60 number.
+
+- VMs get 1 vCPU and 1 GiB, and `--cpu host-passthrough`, so that the guest sees AES-NI. This matters for the benchmarks.
+- Every script needs `QG_WORK_DIR`, a per-job directory that holds a throwaway SSH key (`id_ed25519`) and the cloud-init files. No key is stored in Git or in GitHub.
+- All disks go through the libvirt pool (`vol-create-as`, `vol-upload`). The files are owned by root with the `virt_image_t` SELinux label, and `gh-runner` never needs write access to the directory.
+- The base image name appears in both `roles/vm_image/defaults/main.yml` and `vm/up.sh`. Change both together.
 
 ## Changing the lab
 
@@ -102,6 +164,7 @@ journalctl -u qg-gitops.service -n 50          # output of the last run (look fo
 - Labels: `self-hosted`, `Linux`, `X64`, `qg-lab`. Workflows target it with `runs-on: [self-hosted, qg-lab]`.
 - One runner means one job at a time. Other jobs wait in the queue.
 - `.github/workflows/lab-smoke.yml` checks the whole chain: runner identity, libvirt access and the lock.
+- `.github/workflows/lab-vm.yml` brings up the topology, checks that the client sees AES-NI, then pings the server from the client. Because the router is the only path, a successful ping proves forwarding. `tracepath` shows the hop through `10.0.1.1`. The job runs `topo-down.sh` before and after (`if: always()`), so leftovers from a crashed job are cleaned up. It takes about 40 s.
 
 ### The CI lock
 
@@ -155,5 +218,6 @@ From then on, the host manages itself from `main`.
 
 ## Next steps
 
-- Build a base VM image as code.
-- Create the client, router and server topology on `qg-net-a` and `qg-net-b` from a CI job, then destroy it afterwards.
+- Kernel module CI: build the module for the VM kernel, load it in the topology and run functional tests.
+- Network scenarios on the router: `tc netem` (loss, latency), reduced MTU, UDP blocking.
+- Benchmarks against WireGuard (MTU 1500 and 9000, vCPU allocation and pinning).
