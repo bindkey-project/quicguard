@@ -3,7 +3,7 @@
     path: /etc/dnf/dnf.conf
     section: main
     option: excludepkgs
-    value: kernel*
+    value: kernel kernel-core kernel-modules*
     no_extra_spaces: true
 
 - name: Reboot 10 seconds after a kernel panic
