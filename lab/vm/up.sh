@@ -56,6 +56,7 @@ EOF
 
 # Test NICs: fixed MAC and static IP, one per NET:HOST
 # e.g. qg-net-a:10 -> 52:54:00:0a:00:0a, 10.0.1.10/24
+router=0
 for spec in "$@"; do
     net="${spec%%:*}"
     host="${spec##*:}"
@@ -65,6 +66,9 @@ for spec in "$@"; do
         b) subnet=2 ;;
         *) echo "unknown test network: $net" >&2; exit 1 ;;
     esac
+    if [ "$host" = 1 ]; then
+        router=1
+    fi
     mac="$(printf '52:54:00:0%s:00:%02x' "$letter" "$host")"
     net_args+=(--network "network=$net,model=virtio,mac=$mac")
     cat >> "$vm_dir/network-config" <<EOF
@@ -84,6 +88,14 @@ EOF
 EOF
     fi
 done
+
+# The router (.1) forwards packets between test networks
+if [ "$router" = 1 ]; then
+    cat >> "$vm_dir/user-data" <<EOF
+runcmd:
+    - sysctl -w net.ipv4.ip_forward=1
+EOF
+fi
 
 # cloud-init seed: an ISO labelled "cidata" (NoCloud)
 seed="$vm_dir/seed.iso"

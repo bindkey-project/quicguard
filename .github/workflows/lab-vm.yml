@@ -31,22 +31,27 @@ jobs:
 
       # Leftovers from a crashed job would break up.sh
       - name: Clean leftovers
-        run: lab/vm/down.sh client
+        run: lab/vm/topo-down.sh
 
-      - name: Start VM
-        run: lab/vm/up.sh client qg-net-a:10
-
-      - name: Wait for SSH
-        run: lab/vm/wait-ssh.sh client
+      - name: Start topology
+        run: lab/vm/topo-up.sh
 
       # host-passthrough must expose AES-NI to the guest
-      - name: Check VM
+      - name: Check client
         run: |
-          lab/vm/ssh.sh client 'uname -r && grep -m1 -o -w aes /proc/cpuinfo && ip -br addr && ip route'
+          lab/vm/ssh.sh client \
+            'uname -r && grep -m1 -o -w aes /proc/cpuinfo'
+      
+      # Only path to 10.0.2.0/24 is the router: success proves forwarding
+      - name: Ping server from client
+        run: lab/vm/ssh.sh client 'ping -c 3 -W 2 10.0.2.10'
 
-      - name: Destroy VM
+      - name: Show path
+        run: lab/vm/ssh.sh client 'tracepath -n -m 3 10.0.2.10'
+
+      - name: Destroy topology
         if: always()
-        run: lab/vm/down.sh client
+        run: lab/vm/topo-down.sh
 
       - name: Release lab lock
         if: always()
