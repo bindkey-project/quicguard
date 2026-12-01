@@ -42,7 +42,7 @@ jobs:
       # host-passthrough must expose AES-NI to the guest
       - name: Check VM
         run: |
-          lab/vm/ssh.sh client 'uname -r && grep -m1 -o -w aes /proc/cpuinfo'
+          lab/vm/ssh.sh client 'uname -r && grep -m1 -o -w aes /proc/cpuinfo && ip -br link'
 
       - name: Destroy VM
         if: always()
