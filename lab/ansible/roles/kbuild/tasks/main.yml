@@ -1,0 +1,29 @@
+- name: Install kernel build toolchain
+  ansible.builtin.dnf:
+    name:
+      - make
+      - perl
+      - clang
+      - lld
+      - llvm
+      - bindgen-cli
+      - dwarves
+      - elfutils-libelf-devel
+      - openssl-devel
+      - flex
+      - bison
+      - bc
+      - rustup
+    state: present
+
+# rust-src is required by Rust for Linux
+- name: Install Rust toolchain for the runner
+  ansible.builtin.command:
+    cmd: >-
+      rustup-init -y --no-modify-path --profile minimal
+      --default-toolchain {{ kbuild_rust_version }}
+      --component rust-src
+    creates: "{{ runner_home }}/.rustup/toolchains/\
+        {{ kbuild_rust_version }}-x86_64-unknown-linux-gnu"
+  become: true
+  become_user: "{{ runner_user }}"
