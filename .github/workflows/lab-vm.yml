@@ -34,7 +34,7 @@ jobs:
         run: lab/vm/down.sh client
 
       - name: Start VM
-        run: lab/vm/up.sh client
+        run: lab/vm/up.sh client qg-net-a:10
 
       - name: Wait for SSH
         run: lab/vm/wait-ssh.sh client
