@@ -20,8 +20,11 @@ pub const MASK_LEN: usize = 5;
 /// Errors returned by a cryptographic backend
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoError {
+    /// The packet buffer is too short to hold `header_len + TAG_LEN` bytes.
     InvalidLength,
+    /// AEAD tag verification failed (corrupted or forged packet).
     AuthFailed,
+    /// The underlying crypto backend failed (e.g. kernel crypto API error).
     Backend,
 }
 
@@ -46,6 +49,7 @@ pub trait PacketKey {
 
 /// Header protection
 pub trait HeaderKey {
+    /// Returns the 5-byte header protection mask for `sample`.
     fn mask(&self, sample: &[u8; SAMPLE_LEN]) -> Result<[u8; MASK_LEN], CryptoError>;
 }
 

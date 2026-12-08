@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! Core-only QUIC 1-RTT packet engine shared between userspace tests and the Linux kernel module.
+
 #![no_std]
 
 pub mod crypto;
