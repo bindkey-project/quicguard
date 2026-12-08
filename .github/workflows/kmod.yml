@@ -1,0 +1,106 @@
+name: Kernel module
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "kernel/**"
+      - "lab/kernel/**"
+      - "lab/vm/**"
+      - ".github/workflows/kmod.yml"
+  
+permissions:
+  contents: read
+  
+jobs:
+  kmod:
+    runs-on: [self-hosted, qg-lab]
+    # First kernel build takes ~40min, then it is cached
+    timeout-minutes: 90
+    steps:
+      - name: Take lab lock
+        run: touch /run/qg-lab/busy
+
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Add Rust to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # Assign first: in echo "X=$(cmd)", a failing cmd is ignored
+      - name: Build kernel (cached)
+        run: | 
+          kdir="$(lab/kernel/build.sh)"
+          echo "QG_KDIR=$kdir" >> "$GITHUB_ENV"
+        
+      - name: Build module
+        run: make -C kernel KDIR="$QG_KDIR"
+
+      - name: Show module info
+        run: modinfo kernel/quicguard.ko
+
+      - name: Create work directory and SSH key
+        run: | 
+          echo "QG_WORK_DIR=$RUNNER_TEMP/qg" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/qg"
+          ssh-keygen -q -t ed25519 -N "" \
+            -f "$RUNNER_TEMP/qg/id_ed25519"
+
+      # Leftovers from a crashed job would break up up.sh
+      - name: Clean leftovers
+        run: lab/vm/topo-down.sh
+
+      - name: Start topology on our kernel
+        run: |
+          export QG_KERNEL="$QG_KDIR/arch/x86/boot/bzImage"
+          lab/vm/topo-up.sh
+      
+      # Fails the job if a VM did not boot our kernel
+      - name: Check kernel in VMs
+        run: |
+          for vm in client router server; do
+            kver="$(lab/vm/ssh.sh "$vm" uname -r)"
+            echo "qg-$vm: $kver"
+            test "$kver" = "7.3.4"
+          done
+
+      - name: Copy module to VMs
+        run: |
+          for vm in client router server; do
+            lab/vm/ssh.sh "$vm" 'cat > /tmp/quicguard.ko' \
+            < kernel/quicguard.ko
+          done
+
+      # The module creates qg0: show it to prove it loaded
+      - name: Load module
+        run: |
+          for vm in client router server; do
+            lab/vm/ssh.sh "$vm" \
+            'sudo insmod /tmp/quicguard.ko && ip -br link show qg0'
+          done
+
+      - name: Unload module
+        run: |
+          for vm in client router server; do
+            lab/vm/ssh.sh "$vm" 'sudo rmmod quicguard'
+          done
+
+      # Runs even after a failure, to see what the module printed
+      - name: Show kernel log
+        if: always()
+        run: |
+          for vm in client router server; do
+            echo "== qg-$vm"
+            lab/vm/ssh.sh "$vm" 'sudo dmesg | grep -i quicguard' \
+            || true
+          done
+
+      - name: Destroy topology
+        if: always()
+        run: lab/vm/topo-down.sh
+
+      - name: Release lab lock
+        if: always()
+        run: rm -f /run/qg-lab/busy
