@@ -66,6 +66,37 @@ jobs:
             test "$kver" = "7.3.4"
           done
 
+      - name: Copy module to VMs
+        run: |
+          for vm in client router server; do
+            lab/vm/ssh.sh "$vm" 'cat > /tmp/quicguard.ko' \
+            < kernel/quicguard.ko
+          done
+
+      # The module creates qg0: show it to prove it loaded
+      - name: Load module
+        run: |
+          for vm in client router server; do
+            lab/vm/ssh.sh "$vm" \
+            'sudo insmod /tmp/quicguard.ko && ip -br link show qg0'
+          done
+
+      - name: Unload module
+        run: |
+          for vm in client router server; do
+            lab/vm/ssh.sh "$vm" 'sudo rmmod quicguard'
+          done
+
+      # Runs even after a failure, to see what the module printed
+      - name: Show kernel log
+        if: always()
+        run: |
+          for vm in client router server; do
+            echo "== qg-$vm"
+            lab/vm/ssh.sh "$vm" 'sudo dmesg | grep -i quicguard' \
+            || true
+          done
+
       - name: Destroy topology
         if: always()
         run: lab/vm/topo-down.sh
