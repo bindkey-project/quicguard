@@ -5,3 +5,6 @@
 #![no_std]
 
 pub mod crypto;
+pub mod error;
+pub mod header;
+pub mod varint;
