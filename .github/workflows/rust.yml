@@ -35,10 +35,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          components: rustfmt, clippy
-          targets: x86_64-unknown-none
+        run: |
+          rustup show active-toolchain
+          rustup target add x86_64-unknown-none
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
