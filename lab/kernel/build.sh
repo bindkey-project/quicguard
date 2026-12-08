@@ -11,10 +11,10 @@ URL="https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-$KVER.tar.xz"
 here="$(cd "$(dirname "$0")" && pwd)"
 frag="$here/../../kernel/qg-vm.config"
 cache="${QG_KCACHE:-$HOME/kcache}"
-export PATH="$HOME/.cargo/bin:$PATH
+export PATH="$HOME/.cargo/bin:$PATH"
 
 # Cache key: everything that changes the kernel we get
-key="$( { echo "$KVER"; rustc --version; cat "$frag"; } \ 
+key="$( { echo "$KVER"; rustc --version; cat "$frag"; } \
     | sha256sum | cut -c1-12)"
 kdir="$cache/$key/linux-$KVER"
 
@@ -31,7 +31,7 @@ if [ ! -e "$tarball" ]; then
     curl -fsSL -o "$tarball.part" "$URL"
     mv "$tarball.part" "$tarball"
 fi
-echo "$KSHA256 $tarball" | sha256sum -c - >&2
+echo "$KSHA256  $tarball" | sha256sum -c - >&2
 
 # No .done: start again from a clean dir
 rm -rf "${cache:?}/$key"

@@ -1,0 +1,45 @@
+name: Kernel module
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "kernel/**"
+      - "lab/kernel/**"
+      - ".github/workflows/kmod.yml"
+  
+permissions:
+  contents: read
+  
+jobs:
+  kmod:
+    runs-on: [self-hosted, qg-lab]
+    # First kernel build takes ~40min, then it is cached
+    timeout-minutes: 90
+    steps:
+      - name: Take lab lock
+        run: touch /run/qg-lab/busy
+
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Add Rust to PATH
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # Assign first: in echo "X=$(cmd)", a failing cmd is ignored
+      - name: Build kernel (cached)
+        run: | 
+          kdir="$(lab/kernel/build.sh)"
+          echo "QG_KDIR=$kdir" >> "$GITHUB_ENV"
+        
+      - name: Build module
+        run: make -C kernel KDIR="$QG_KDIR"
+
+      - name: Show module info
+        run: modinfo kernel/quicguard.ko
+
+      - name: Release lab lock
+        if: always()
+        run: rm -f /run/qg-lab/busy
