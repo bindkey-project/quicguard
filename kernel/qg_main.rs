@@ -5,6 +5,12 @@
 use core::ptr;
 use kernel::{bindings, error::to_result, prelude::*};
 
+/// QUIC packet engine, compiled from crates/qg-engine (see docs/kernel.md §5).
+#[path = "../crates/qg-engine/src"]
+pub mod engine {
+    pub mod crypto;
+}
+
 // Functions provided by qg_glue.c; must match qg_glue.h exactly.
 unsafe extern "C" {
     fn qg_glue_hello() -> c_int;

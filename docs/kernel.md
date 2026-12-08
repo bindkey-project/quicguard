@@ -183,6 +183,15 @@ The second build is the strict one. Every rule below comes from it.
 7. **Use relative paths inside the crate** (`super::varint`, not `crate::varint`).
    Inside the kernel module, `crate` means the module itself, not the engine (see [section 5](#5-how-the-engine-gets-into-the-module)).
 8. **`unsafe` is not allowed** in the engine. If something seems to need it, ask side A.
+9. **Every `pub` item has a `///` doc comment**: modules, types, enum variants, fields, functions and trait methods.
+   The kernel builds Rust with `-Wmissing_docs` and `-Wunreachable_pub`, and `CONFIG_WERROR` turns them into errors.
+   To catch this with Cargo too, the root `Cargo.toml` enables both lints:
+
+   ```toml
+   [workspace.lints.rust]
+   missing_docs = "warn"
+   unreachable_pub = "warn"
+   ```
 
 ### Testing
 
@@ -222,22 +231,30 @@ connection migration. They come after the first end-to-end ping.
 ## 5. How the engine gets into the module
 
 Kbuild compiles the module as one Rust crate and cannot use Cargo, so the engine sources are pulled in
-with `#[path]`. Something like this in `kernel/qg_main.rs`:
+with `#[path]` in `kernel/qg_main.rs`:
 
 ```rust
+/// QUIC packet engine, compiled from crates/qg-engine (see docs/kernel.md §5).
 #[path = "../crates/qg-engine/src"]
-mod engine {
-    pub mod varint;
-    pub mod header;
-    // one line per file of the engine
+pub mod engine {
+    pub mod crypto;
+    // one `pub mod` line per file of the engine
 }
 ```
 
-That is why the engine must have no dependencies, must use `super::` paths, and must keep
-`lib.rs` limited to `#![no_std]` plus `pub mod` lines.
+- `#[path]` on an inline `mod { }` sets the **directory** where `rustc` looks for the submodules,
+  relative to `qg_main.rs`. `pub mod crypto;` therefore reads `crates/qg-engine/src/crypto.rs`.
+- The engine's `lib.rs` is **not** used by the module: its `#![no_std]` is a crate-level attribute,
+  which is not allowed in a submodule (the module is already `no_std`). So `lib.rs` must stay limited to
+  `#![no_std]` plus `pub mod` lines, and **every new engine file needs a matching line here**.
+- `engine` is `pub`: otherwise every engine item the module does not use yet triggers a `dead_code`
+  warning, which is an error in the kernel build. It also needs its own doc comment (`missing_docs`).
 
-**Status: not validated yet.** Step A1 below tests this mechanism with a skeleton engine.
-This section will be updated with the exact method once it works.
+That is why the engine must have no dependencies, must use `super::` paths, and must document
+every `pub` item.
+
+**Status: validated in step A1.** `crypto.rs` compiles inside the module, and the only errors were missing
+doc comments in the engine (now rule 9 of [section 4](#4-side-b-rules-qg-engine)).
 
 ## 6. Side A rules (`kernel/`)
 
