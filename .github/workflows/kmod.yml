@@ -81,6 +81,16 @@ jobs:
             'sudo insmod /tmp/quicguard.ko && ip -br link show qg0'
           done
 
+      # The module opens a kernel UDP socket on port 443
+      - name: Check UDP socket
+        run: lab/vm/ssh.sh server 'ss -uln | grep ":443"'
+
+      - name: Send UDP datagram from client to server
+        run: |
+          lab/vm/ssh.sh client 'echo hello > /dev/udp/10.0.2.10/443'
+          sleep 1
+          lab/vm/ssh.sh server 'sudo dmesg | grep "quicguard: udp rx: 6 bytes"'
+
       - name: Unload module
         run: |
           for vm in client router server; do

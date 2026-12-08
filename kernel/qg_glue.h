@@ -3,10 +3,14 @@
 #ifndef QG_GLUE_H
 #define QG_GLUE_H
 
-struct net_device;
+#include <linux/types.h>
 
-int qg_glue_hello(void);
+struct net_device;
+struct socket;
+
 int qg_netdev_create(struct net_device **out);
 void qg_netdev_destroy(struct net_device *dev);
+int qg_udp_create(u16 port, struct socket **out);
+void qg_udp_destroy(struct socket *sock);
 
 #endif
