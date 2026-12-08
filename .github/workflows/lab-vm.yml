@@ -41,6 +41,13 @@ jobs:
         run: |
           lab/vm/ssh.sh client \
             'uname -r && grep -m1 -o -w aes /proc/cpuinfo'
+
+      # Info needed to boot our own kernel on this disk
+      - name: Show boot info
+        run: | 
+          lab/vm/ssh.sh client \
+            'cat /proc/cmdline; findmnt -no SOURCE,OPTIONS /;
+            lsblk -o NAME,FSTYPE,PARTUUID,MOUNTPOINTS'
       
       # Only path to 10.0.2.0/24 is the router: success proves forwarding
       - name: Ping server from client
