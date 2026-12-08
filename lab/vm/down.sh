@@ -19,7 +19,7 @@ if virsh_sys dominfo "$dom" >/dev/null 2>&1; then
 fi
 
 # Delete the per-VM volumes, never the base image
-for vol in "$dom.qcow2" "$dom-seed.iso"; do
+for vol in "$dom.qcow2" "$dom-seed.iso" "$dom-kernel"; do
     if virsh_sys vol-info "$vol" --pool "$POOL" >/dev/null 2>&1
     then
         virsh_sys vol-delete "$vol" --pool "$POOL"

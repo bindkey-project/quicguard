@@ -110,6 +110,19 @@ virsh_sys vol-create-as "$POOL" "$seed_vol" \
     "$(stat -c %s "$seed")" --format raw
 virsh_sys vol-upload "$seed_vol" "$seed" --pool "$POOL"
 
+# Optional: boot our own kernel (QG_KERNEL = path to a bzImage)
+# instead of the image's one. No initramfs: root is /dev/vda3
+boot_args=()
+if [ -n "${QG_KERNEL:-}" ]; then
+    kvol="qg-$name-kernel"
+    virsh_sys vol-create-as "$POOL" "$kvol" \
+        "$(stat -c %s "$QG_KERNEL")" --format raw
+    virsh_sys vol-upload "$kvol" "$QG_KERNEL" --pool "$POOL"
+    kpath="$(virsh_sys vol-path "$kvol" --pool "$POOL")"
+    kargs="root=/dev/vda3 rootflags=subvol=root rw"
+    kargs="$kargs console=ttyS0 no_timer_check"
+    boot_args=(--boot "kernel=$kpath,kernel_args=\"$kargs\"")
+fi
 
 # Define and boot the VM: admin NIC on "default", then test NICs
 virt-install --connect qemu:///system \
@@ -120,6 +133,7 @@ virt-install --connect qemu:///system \
     --import \
     --disk vol="$POOL/qg-$name.qcow2",bus=virtio \
     --disk vol="$POOL/$seed_vol",device=cdrom \
+    "${boot_args[@]}" \
     "${net_args[@]}" \
     --graphics none \
     --noautoconsole

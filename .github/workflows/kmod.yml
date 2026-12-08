@@ -6,6 +6,7 @@ on:
     paths:
       - "kernel/**"
       - "lab/kernel/**"
+      - "lab/vm/**"
       - ".github/workflows/kmod.yml"
   
 permissions:
@@ -39,6 +40,35 @@ jobs:
 
       - name: Show module info
         run: modinfo kernel/quicguard.ko
+
+      - name: Create work directory and SSH key
+        run: | 
+          echo "QG_WORK_DIR=$RUNNER_TEMP/qg" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/qg"
+          ssh-keygen -q -t ed25519 -N "" \
+            -f "$RUNNER_TEMP/qg/id_ed25519"
+
+      # Leftovers from a crashed job would break up up.sh
+      - name: Clean leftovers
+        run: lab/vm/topo-down.sh
+
+      - name: Start topology on our kernel
+        run: |
+          export QG_KERNEL="$QG_KDIR/arch/x86/boot/bzImage"
+          lab/vm/topo-up.sh
+      
+      # Fails the job if a VM did not boot our kernel
+      - name: Check kernel in VMs
+        run: |
+          for vm in client router server; do
+            kver="$(lab/vm/ssh.sh "$vm" uname -r)"
+            echo "qg-$vm: $kver"
+            test "$kver" = "7.3.4"
+          done
+
+      - name: Destroy topology
+        if: always()
+        run: lab/vm/topo-down.sh
 
       - name: Release lab lock
         if: always()
