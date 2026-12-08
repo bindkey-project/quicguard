@@ -42,6 +42,8 @@ lab/
 │       ├── gitops/          # ansible-pull service + timer
 │       ├── runner/          # gh-runner user, GitHub Actions runner, systemd unit, CI lock
 │       └── kbuild/          # kernel build toolchain (LLVM, bindgen) and Rust for gh-runner
+├── kernel/
+│   └── build.sh             # builds the test VM kernel, cached (see "Kernel module CI")
 └── vm/                      # test VM scripts, run by CI jobs (see "Test VMs")
     ├── up.sh
     ├── down.sh
@@ -101,10 +103,12 @@ The three VMs boot in parallel. The script then waits until each one answers ove
 | Script | What it does |
 |---|---|
 | `up.sh NAME [NET:HOST]...` | Creates a copy-on-write overlay `qg-NAME.qcow2` on the base image and writes the cloud-init `meta-data`, `user-data` and `network-config`. It uploads the seed ISO (`cidata` label) into the pool and boots `qg-NAME` with `virt-install --import`: one admin NIC, plus one test NIC per `NET:HOST` |
-| `down.sh NAME` | Powers off and undefines `qg-NAME`, then deletes its two volumes. It never touches the base image and is safe to run twice |
+| `down.sh NAME` | Powers off and undefines `qg-NAME`, then deletes its volumes (overlay, seed, kernel). It never touches the base image and is safe to run twice |
 | `ssh.sh NAME CMD...` | Finds the VM's IP on `default` (`virsh domifaddr`) and runs a command as user `fedora` |
 | `wait-ssh.sh NAME` | Retries `ssh.sh` for about 3 minutes until the VM answers |
 | `topo-up.sh` / `topo-down.sh` | Create or destroy the client, router and server topology. `topo-down.sh` is safe to run twice |
+
+If `QG_KERNEL` holds the path of a `bzImage`, `up.sh` boots the VM on that kernel instead of Fedora's (see "Kernel module CI"). Otherwise nothing changes.
 
 ### Addressing conventions
 
@@ -167,6 +171,7 @@ journalctl -u qg-gitops.service -n 50          # output of the last run (look fo
 - One runner means one job at a time. Other jobs wait in the queue.
 - `.github/workflows/lab-smoke.yml` checks the whole chain: runner identity, libvirt access and the lock.
 - `.github/workflows/lab-vm.yml` brings up the topology, checks that the client sees AES-NI, then pings the server from the client. Because the router is the only path, a successful ping proves forwarding. `tracepath` shows the hop through `10.0.1.1`. The job runs `topo-down.sh` before and after (`if: always()`), so leftovers from a crashed job are cleaned up. It takes about 40 s.
+- `.github/workflows/kmod.yml` builds the kernel and the module, boots the topology on that kernel, then loads and unloads the module in every VM (see below). It takes about 1 min 20 s when the kernel is cached.
 
 ### The CI lock
 
@@ -192,6 +197,40 @@ A self-hosted runner executes workflow code on our hardware, and anyone can fork
 - The runner runs as `gh-runner`: no sudo and no `wheel`, only the `libvirt` and `kvm` groups. Its unit sets `NoNewPrivileges`, `ProtectSystem=full` and `PrivateTmp`.
 - Workflows set `permissions: contents: read`.
 - Never commit secrets (runner token, private keys) or host addresses.
+
+## Kernel module CI
+
+The module is written in Rust for Linux, so Fedora's kernel cannot load it. The test VMs boot **our own kernel** (Linux 7.3.4 with `CONFIG_RUST`) on the usual Fedora Cloud disk, so cloud-init, SSH and the test networks stay the same.
+
+```
+push (kernel/**, lab/kernel/**, lab/vm/**)
+  → lab/kernel/build.sh     kernel 7.3.4, cached: ~11 min once, then ~1 s
+  → make -C kernel          quicguard.ko for that kernel (vermagic 7.3.4)
+  → topo-up.sh              3 VMs booted on our bzImage (QG_KERNEL)
+  → uname -r = 7.3.4        in every VM, or the job fails
+  → copy .ko, insmod, check qg0, rmmod, dmesg
+  → topo-down.sh            always
+```
+
+### Kernel build and cache
+
+- `kernel/qg-vm.config` is a config fragment (Rust, no debug info, btrfs, ISO9660, netem). `build.sh` applies it on top of `make defconfig kvm_guest.config`, then fails if `olddefconfig` dropped any `CONFIG_` line of the fragment (a typo or a missing dependency).
+- The kernel tarball is pinned by SHA-256 and downloaded once into `~gh-runner/kcache/dl/`.
+- Each build lives in `~gh-runner/kcache/<key>/`. The key is a hash of the kernel version, `rustc --version` and the fragment, so changing any of them triggers a rebuild. A `.done` marker is written only after a successful build, and a crashed build is wiped and started again.
+- `build.sh` prints the kernel build dir on stdout and its logs on stderr. The workflow stores that dir in `QG_KDIR`, and the module Makefile uses it as `KDIR`.
+- The Rust version (`kbuild_rust_version`) must match the one used for the kernel. Old cache entries are not cleaned automatically yet.
+
+### Booting the VMs on our kernel
+
+- `up.sh` uploads the `bzImage` into the pool (`qg-NAME-kernel`), because QEMU cannot read the runner's home. It then boots with `virt-install --boot kernel=…,kernel_args=…`.
+- There is no initramfs, so the kernel arguments name the root partition directly: `root=/dev/vda3 rootflags=subvol=root rw console=ttyS0 no_timer_check`. Everything needed to boot (virtio, btrfs, ISO9660, AHCI, serial console) is built in (`=y`).
+- Booting takes about 60 s, against about 30 s with Fedora's kernel.
+
+### Loading the module
+
+- The `.ko` is copied over SSH (`ssh.sh vm 'cat > /tmp/quicguard.ko' < kernel/quicguard.ko`), then loaded with `sudo insmod`.
+- The job checks that `qg0` exists, unloads the module, and always prints `dmesg | grep quicguard` before the VMs are destroyed, even after a failure.
+- `loading out-of-tree module taints kernel` in `dmesg` is expected.
 
 ## Setting up a new host from scratch
 
@@ -221,6 +260,6 @@ From then on, the host manages itself from `main`.
 
 ## Next steps
 
-- Kernel module CI: build the module for the VM kernel, load it in the topology and run functional tests.
+- Kernel module functional tests: bring `qg0` up, then traffic from client to server through the tunnel.
 - Network scenarios on the router: `tc netem` (loss, latency), reduced MTU, UDP blocking.
 - Benchmarks against WireGuard (MTU 1500 and 9000, vCPU allocation and pinning).
