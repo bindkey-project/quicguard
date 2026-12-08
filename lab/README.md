@@ -40,7 +40,8 @@ lab/
 │       ├── libvirt/         # virtualization packages, modular libvirt daemons, test networks
 │       ├── vm_image/        # xorriso, qg-images pool, pinned Fedora Cloud base image
 │       ├── gitops/          # ansible-pull service + timer
-│       └── runner/          # gh-runner user, GitHub Actions runner, systemd unit, CI lock
+│       ├── runner/          # gh-runner user, GitHub Actions runner, systemd unit, CI lock
+│       └── kbuild/          # kernel build toolchain (LLVM, bindgen) and Rust for gh-runner
 └── vm/                      # test VM scripts, run by CI jobs (see "Test VMs")
     ├── up.sh
     ├── down.sh
@@ -54,11 +55,12 @@ lab/
 
 | Role | What it manages |
 |---|---|
-| `base` | `excludepkgs=kernel*` in `dnf.conf`; `kernel.panic=10` (reboot 10 s after a panic); SSH password authentication disabled; `dnf-makecache.timer` disabled |
+| `base` | `excludepkgs=kernel kernel-core kernel-modules*` in `dnf.conf` (the host kernel never changes, but `kernel-headers` and `kernel-srpm-macros` still update); `kernel.panic=10` (reboot 10 s after a panic); SSH password authentication disabled; `dnf-makecache.timer` disabled |
 | `libvirt` | The `@virtualization` group and `python3-lxml`. It switches from the monolithic `libvirtd` to the modular daemons (`virtqemud`, `virtnetworkd`, `virtstoraged`) and defines the isolated test networks |
 | `vm_image` | `xorriso`, the `qg-images` libvirt pool (`/var/lib/libvirt/images/qg`) and the pinned Fedora Cloud base image, checked by SHA-256 |
 | `gitops` | `git`, `ansible`, `qg-gitops.service` (runs `ansible-pull` on `main`) and `qg-gitops.timer` (every 15 min) |
 | `runner` | The `gh-runner` system user (groups `libvirt` and `kvm`, no sudo). It installs a pinned runner version with a checksum, registers it once, and manages `qg-runner.service` and the `/run/qg-lab` lock directory |
+| `kbuild` | The toolchain to build a Rust for Linux kernel (`clang`, `lld`, `llvm`, `bindgen-cli`, `dwarves`…). It installs Rust `kbuild_rust_version` with `rust-src` for `gh-runner` through `rustup-init` |
 
 ### Test networks
 
@@ -215,6 +217,7 @@ From then on, the host manages itself from `main`.
 | `qg-runner.service`: `203/EXEC`, *Permission denied* | `bin/runsvc.sh` is not executable, and SELinux blocks systemd from executing files in `/var/lib` | `ExecStart=/usr/bin/bash …/bin/runsvc.sh` |
 | `--check` fails on a `dnf` task | `python3-libdnf5` is missing until the first real run | Run once without `--check` |
 | *Module invocation had junk after the JSON data* | Shows up only with `sudo` over SSH | Harmless, ignore it |
+| `dnf`: *Depsolve Error*, `kernel-headers … filtered out by exclude filtering` | `excludepkgs=kernel*` also matched `kernel-headers` (needed by `glibc-devel`, so by `clang`) and `kernel-srpm-macros` (needed by `perl`) | Exclude only `kernel kernel-core kernel-modules*` |
 
 ## Next steps
 
