@@ -1,0 +1,66 @@
+name: Lab VM test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "lab/vm/**"
+      - ".github/workflows/lab-vm.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  vm:
+    runs-on: [self-hosted, qg-lab]
+    timeout-minutes: 15
+    steps:
+      - name: Take lab lock
+        run: touch /run/qg-lab/busy
+
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Create work directory and SSH key
+        run: |
+          echo "QG_WORK_DIR=$RUNNER_TEMP/qg" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/qg"
+          ssh-keygen -q -t ed25519 -N "" -f "$RUNNER_TEMP/qg/id_ed25519"
+
+      # Leftovers from a crashed job would break up.sh
+      - name: Clean leftovers
+        run: lab/vm/topo-down.sh
+
+      - name: Start topology
+        run: lab/vm/topo-up.sh
+
+      # host-passthrough must expose AES-NI to the guest
+      - name: Check client
+        run: |
+          lab/vm/ssh.sh client \
+            'uname -r && grep -m1 -o -w aes /proc/cpuinfo'
+
+      # Info needed to boot our own kernel on this disk
+      - name: Show boot info
+        run: | 
+          lab/vm/ssh.sh client \
+            'cat /proc/cmdline; findmnt -no SOURCE,OPTIONS /;
+            lsblk -o NAME,FSTYPE,PARTUUID,MOUNTPOINTS'
+      
+      # Only path to 10.0.2.0/24 is the router: success proves forwarding
+      - name: Ping server from client
+        run: lab/vm/ssh.sh client 'ping -c 3 -W 2 10.0.2.10'
+
+      - name: Show path
+        run: lab/vm/ssh.sh client 'tracepath -n -m 3 10.0.2.10'
+
+      - name: Destroy topology
+        if: always()
+        run: lab/vm/topo-down.sh
+
+      - name: Release lab lock
+        if: always()
+        run: rm -f /run/qg-lab/busy
+

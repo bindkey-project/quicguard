@@ -1,1 +1,2 @@
 obj-m := quicguard.o
+quicguard-y := qg_main.o qg_glue.o

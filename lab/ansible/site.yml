@@ -1,0 +1,10 @@
+- name: Configure lab hosts
+  hosts: lab
+  become: true
+  roles:
+    - base
+    - libvirt
+    - vm_image
+    - gitops
+    - runner
+    - kbuild

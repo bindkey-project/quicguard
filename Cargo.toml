@@ -26,3 +26,7 @@ rcgen = "0.13"
 
 [workspace.lints.clippy]
 unwrap_used = "warn"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
