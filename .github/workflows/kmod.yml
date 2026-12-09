@@ -123,7 +123,7 @@ jobs:
         run: |
           for vm in client router server; do
             echo "== qg-$vm"
-            lab/vm/ssh.sh "$vm" 'sudo dmesg | grep -i quicguard' \
+            lab/vm/ssh.sh "$vm" 'sudo dmesg | sed -n "/cut here/,/end trace/p"' \
             || true
           done
 
