@@ -7,4 +7,6 @@
 pub mod crypto;
 pub mod error;
 pub mod header;
+pub mod pn;
+pub mod protect;
 pub mod varint;
