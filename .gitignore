@@ -3,3 +3,4 @@
 /weeklys
 /tests-ouiyam
 /lab/ansible/host_vars/*.yml
+__pycache__/
