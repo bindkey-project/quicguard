@@ -18,6 +18,8 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ipnet = "2"
+# Interface réseau virtuelle TUN (async avec tokio)
+tun-rs = { version = "2", features = ["async"] }
 
 # Certificats de test (outil de développement)
 rcgen = "0.13"
