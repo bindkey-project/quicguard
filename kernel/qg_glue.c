@@ -4,6 +4,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/if_arp.h>
+#include <linux/ip.h>
 #include <linux/netdevice.h>
 #include <linux/printk.h>
 #include <net/udp_tunnel.h>
@@ -60,17 +61,45 @@ void qg_netdev_destroy(struct net_device *dev)
  * Called by the kernel for every UDP datagram received on our port,
  * in softirq context: no sleeping. skb->data points at the UDP header,
  * and the UDP checksum has already been verified.
+ * The payload is an IPv4 packet: hand it to the stack as received on qg0.
  * Returning 0 means we consumed the skb.
  */
 static int qg_udp_rcv(struct sock *sk, struct sk_buff *skb)
 {
-	pr_info_ratelimited("udp rx: %u bytes\n",
-			    skb->len - (unsigned int)sizeof(struct udphdr));
+	struct net_device *dev = rcu_dereference_sk_user_data(sk);
+
+	if (!dev)
+		goto drop;
+
+	/* Strip the outer UDP header. */
+	if (!pskb_pull(skb, sizeof(struct udphdr)))
+		goto drop;
+
+	/* The payload must start with an IPv4 header. */
+	skb_reset_network_header(skb);
+	if (!pskb_network_may_pull(skb, sizeof(struct iphdr)) ||
+	    ip_hdr(skb)->version != 4)
+		goto drop;
+
+	/* Forget the outer packet (route, conntrack, mark): it is a new packet now. */
+	skb_scrub_packet(skb, false);
+	skb_reset_mac_header(skb);
+	skb->dev = dev;
+	skb->protocol = htons(ETH_P_IP);
+	skb->pkt_type = PACKET_HOST;
+	skb->ip_summed = CHECKSUM_NONE;
+
+	DEV_STATS_INC(dev, rx_packets);
+	DEV_STATS_ADD(dev, rx_bytes, skb->len);
+	netif_rx(skb);
+	return 0;
+
+drop:
 	kfree_skb(skb);
 	return 0;
 }
 
-int qg_udp_create(u16 port, struct socket **out)
+int qg_udp_create(u16 port, struct net_device *dev, struct socket **out)
 {
 	struct udp_port_cfg port_cfg = {
 		.family = AF_INET,
@@ -79,6 +108,7 @@ int qg_udp_create(u16 port, struct socket **out)
 		.use_udp_checksums = true,
 	};
 	struct udp_tunnel_sock_cfg tun_cfg = {
+		.sk_user_data = dev,
 		.encap_type = 1,
 		.encap_rcv = qg_udp_rcv,
 	};

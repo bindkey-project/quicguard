@@ -7,6 +7,7 @@ on:
       - "kernel/**"
       - "lab/kernel/**"
       - "lab/vm/**"
+      - "tests/kmod/**"
       - ".github/workflows/kmod.yml"
   
 permissions:
@@ -87,11 +88,24 @@ jobs:
       - name: Check UDP socket
         run: lab/vm/ssh.sh server 'ss -uln | grep ":443"'
 
-      - name: Send UDP datagram from client to server
+      # Server end of the tunnel: qg0 up with 10.99.0.2/24
+      - name: Configure qg0 on server
         run: |
-          lab/vm/ssh.sh client 'echo hello > /dev/udp/10.0.2.10/443'
+          lab/vm/ssh.sh server \
+            'sudo ip addr add 10.99.0.2/24 dev qg0 && sudo ip link set qg0 up'
+
+      # Hand-made ping 10.99.0.1 -> 10.99.0.2, wrapped in UDP, from the client:
+      # the server must receive it on qg0 and its IP stack must accept it
+      - name: Receive a tunnelled packet on server
+        run: |
+          lab/vm/ssh.sh client 'python3 - 10.0.2.10 10.99.0.1 10.99.0.2' \
+            < tests/kmod/inner_ping.py
           sleep 1
-          lab/vm/ssh.sh server 'sudo dmesg | grep "quicguard: udp rx: 6 bytes"'
+          lab/vm/ssh.sh server '
+            rx=$(cat /sys/class/net/qg0/statistics/rx_packets)
+            echos=$(nstat -az IcmpInEchos | awk "/IcmpInEchos/ { print \$2 }")
+            echo "qg0 rx_packets=$rx IcmpInEchos=$echos"
+            test "$rx" -ge 1 && test "$echos" -ge 1'
 
       - name: Unload module
         run: |
