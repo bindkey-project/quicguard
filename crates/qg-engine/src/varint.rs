@@ -22,35 +22,23 @@ pub const fn encoded_len(val: u64) -> Result<usize, Error> {
     }
 }
 
-///Encodes 'val' as a QUIC varint into the start of 'out'.
+fn write(out: &mut [u8], bytes: &[u8]) -> Result<usize, Error> {
+    let dst = out.get_mut(..bytes.len()).ok_or(Error::BufferTooSmall)?;
+    dst.copy_from_slice(bytes);
+    Ok(bytes.len())
+}
+
+/// Encodes `val` as a QUIC varint into the start of `out`.
 ///
-/// Returns the number of bytes written (1, 2, 4, 8).
+/// Returns the number of bytes written (1, 2, 4 or 8).
 pub fn encode(val: u64, out: &mut [u8]) -> Result<usize, Error> {
-    let len = encoded_len(val)?;
-    let Some(dst) = out.get_mut(..len) else {
-        return Err(Error::BufferTooSmall);
-    };
-
-    match len {
-        1 => {
-            dst.copy_from_slice(&[val as u8]);
-        }
-        2 => {
-            let bytes = ((val as u16) | (0b01 << 14)).to_be_bytes();
-            dst.copy_from_slice(&bytes);
-        }
-        4 => {
-            let bytes = ((val as u32) | (0b10 << 30)).to_be_bytes();
-            dst.copy_from_slice(&bytes);
-        }
-        8 => {
-            let bytes = (val | (0b11 << 62)).to_be_bytes();
-            dst.copy_from_slice(&bytes);
-        }
-        _ => return Err(Error::Malformed),
+    match encoded_len(val)? {
+        1 => write(out, &[val as u8]),
+        2 => write(out, &((val as u16) | (0b01 << 14)).to_be_bytes()),
+        4 => write(out, &((val as u32) | (0b10 << 30)).to_be_bytes()),
+        8 => write(out, &(val | (0b11 << 62)).to_be_bytes()),
+        _ => Err(Error::Malformed),
     }
-
-    Ok(len)
 }
 
 ///Decodes a QUIC varint from the start of 'buf'.
