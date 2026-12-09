@@ -15,7 +15,7 @@ use crate::{quic, tun, tunnel};
 /// Adresse TUN du client, fixe pour l'instant : au jalon 2, elle viendra d'ADDRESS_ASSIGN.
 const TUN_ADDR: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 2), 24);
 
-pub async fn run(args: ClientArgs) -> Result<()> {
+pub(crate) async fn run(args: ClientArgs) -> Result<()> {
     let config = client_config(&args)?;
 
     // Port local 0 : le système choisit un port UDP libre.

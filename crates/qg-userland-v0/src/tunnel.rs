@@ -10,7 +10,7 @@ use crate::tun;
 
 /// Fait passer les paquets TUN ↔ QUIC jusqu'à ce qu'un des deux sens échoue
 /// (en général : la connexion est fermée). L'erreur renvoyée est la raison de l'arrêt.
-pub async fn forward(conn: &quinn::Connection, dev: &AsyncDevice) -> Result<()> {
+pub(crate) async fn forward(conn: &quinn::Connection, dev: &AsyncDevice) -> Result<()> {
     tokio::try_join!(tun_to_quic(conn, dev), quic_to_tun(conn, dev))?;
     Ok(())
 }

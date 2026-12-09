@@ -8,14 +8,14 @@ use ipnet::Ipv4Net;
 /// QuicGuard v0 : VPN MASQUE CONNECT-IP en espace utilisateur.
 #[derive(Debug, Parser)]
 #[command(version, about)]
-pub struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
     pub command: Command,
 }
 
 /// Les deux modes de fonctionnement du binaire.
 #[derive(Debug, Subcommand)]
-pub enum Command {
+pub(crate) enum Command {
     /// Lance le serveur : accepte les requêtes CONNECT-IP.
     Server(ServerArgs),
     /// Lance le client : ouvre un tunnel vers un serveur.
@@ -25,7 +25,7 @@ pub enum Command {
 }
 
 #[derive(Debug, Args)]
-pub struct ServerArgs {
+pub(crate) struct ServerArgs {
     /// Adresse et port UDP d'écoute.
     #[arg(long, default_value = "0.0.0.0:4433")]
     pub listen: SocketAddr,
@@ -44,7 +44,7 @@ pub struct ServerArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct ClientArgs {
+pub(crate) struct ClientArgs {
     /// Adresse et port UDP du serveur.
     #[arg(long)]
     pub server: SocketAddr,
@@ -59,7 +59,7 @@ pub struct ClientArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct GenCertArgs {
+pub(crate) struct GenCertArgs {
     /// Nom DNS mis dans le certificat (doit correspondre au --name du client).
     #[arg(long, default_value = "localhost")]
     pub name: String,

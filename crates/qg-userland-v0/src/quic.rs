@@ -6,7 +6,7 @@ use std::time::Duration;
 use rustls::crypto::CryptoProvider;
 
 /// ALPN de HTTP/3 (RFC 9114), exigé par la spec v0.
-pub const ALPN_H3: &[u8] = b"h3";
+pub(crate) const ALPN_H3: &[u8] = b"h3";
 
 /// Taille des buffers de datagrammes QUIC (envoi et réception) : 1 Mio.
 const DATAGRAM_BUFFER: usize = 1024 * 1024;
@@ -15,7 +15,7 @@ const DATAGRAM_BUFFER: usize = 1024 * 1024;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
 /// Le provider crypto de rustls : `ring`, le même que quinn.
-pub fn crypto_provider() -> Arc<CryptoProvider> {
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
@@ -23,7 +23,7 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
 ///
 /// `datagram_receive_buffer_size(Some(..))` annonce le paramètre de transport
 /// `max_datagram_frame_size` (RFC 9221) : c'est ce qui active les DATAGRAM.
-pub fn transport_config() -> Arc<quinn::TransportConfig> {
+pub(crate) fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER));
     transport.datagram_send_buffer_size(DATAGRAM_BUFFER);

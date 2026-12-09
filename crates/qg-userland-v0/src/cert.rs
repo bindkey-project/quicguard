@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 
 use crate::cli::GenCertArgs;
 
-pub fn generate(args: GenCertArgs) -> Result<()> {
+pub(crate) fn generate(args: GenCertArgs) -> Result<()> {
     let certified = rcgen::generate_simple_self_signed(vec![args.name.clone()])
         .context("generation du certificat")?;
 

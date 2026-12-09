@@ -12,7 +12,7 @@ use tun_rs::AsyncDevice;
 use crate::cli::ServerArgs;
 use crate::{quic, tun, tunnel};
 
-pub async fn run(args: ServerArgs) -> Result<()> {
+pub(crate) async fn run(args: ServerArgs) -> Result<()> {
     let config = server_config(&args)?;
     let endpoint = quinn::Endpoint::server(config, args.listen)
         .with_context(|| format!("écoute impossible sur {}", args.listen))?;
