@@ -73,12 +73,12 @@ jobs:
             < kernel/quicguard.ko
           done
 
-      # The module creates qg0: show it to prove it loaded
+      # The client gets the server as its tunnel peer (10.0.2.10)
       - name: Load module
         run: |
           lab/vm/ssh.sh client \
             'sudo insmod /tmp/quicguard.ko peer_ip=0x0a00020a && ip -br link show qg0'
-          for vm in client router server; do
+          for vm in router server; do
             lab/vm/ssh.sh "$vm" \
             'sudo insmod /tmp/quicguard.ko && ip -br link show qg0'
           done
