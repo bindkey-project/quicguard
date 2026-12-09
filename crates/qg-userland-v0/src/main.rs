@@ -8,6 +8,7 @@ use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 mod tun;
+mod tunnel;
 
 use crate::cli::{Cli, Command};
 

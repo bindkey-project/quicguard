@@ -3,12 +3,14 @@
 use std::fs;
 use std::sync::Arc;
 
-use crate::cli::ServerArgs;
-use crate::{quic, tun};
 use anyhow::{Context, Result};
 use ipnet::Ipv4Net;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tun_rs::AsyncDevice;
+
+use crate::cli::ServerArgs;
+use crate::{quic, tun, tunnel};
 
 pub async fn run(args: ServerArgs) -> Result<()> {
     let config = server_config(&args)?;
@@ -23,19 +25,14 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         .hosts()
         .next()
         .context("pool d'adresses trop petit")?;
-    let tun = tun::create(Ipv4Net::new(tun_ip, args.pool.prefix_len())?)?;
-    tokio::spawn(async move {
-        if let Err(e) = tun::log_packets(&tun).await {
-            tracing::warn!(error = %e, "lecture TUN arrêtée");
-        }
-    });
+    let dev = tun::create(Ipv4Net::new(tun_ip, args.pool.prefix_len())?)?;
 
+    // Jalon 1 : un seul client à la fois. Deux tunnels liraient la même TUN et se
+    // voleraient les paquets ; il faudra une table « adresse → client » (jalon 2).
     while let Some(incoming) = endpoint.accept().await {
-        tokio::spawn(async move {
-            if let Err(e) = handle_connection(incoming).await {
-                tracing::warn!(error = %e, "connexion échouée");
-            }
-        });
+        if let Err(e) = handle_connection(incoming, &dev).await {
+            tracing::warn!(error = %e, "connexion échouée");
+        }
     }
     Ok(())
 }
@@ -64,23 +61,14 @@ fn server_config(args: &ServerArgs) -> Result<quinn::ServerConfig> {
     Ok(config)
 }
 
-/// Termine le handshake d'un client puis renvoie chaque datagramme reçu (écho).
-async fn handle_connection(incoming: quinn::Incoming) -> Result<()> {
+/// Termine le handshake d'un client puis fait passer ses paquets jusqu'à la déconnexion.
+async fn handle_connection(incoming: quinn::Incoming, dev: &AsyncDevice) -> Result<()> {
     let remote = incoming.remote_address();
     let conn = incoming.await?;
-    tracing::info!(%remote, "client connecté");
+    tracing::info!(%remote, "client connecté, tunnel ouvert");
 
-    // read_datagram() échoue quand la connexion se ferme : l'erreur est la raison.
-    let reason = loop {
-        match conn.read_datagram().await {
-            Ok(datagram) => {
-                tracing::info!(%remote, len = datagram.len(), "datagramme reçu, renvoi en écho");
-                conn.send_datagram(datagram)?;
-            }
-            Err(reason) => break reason,
-        }
-    };
-
-    tracing::info!(%remote, %reason, "client déconnecté");
+    if let Err(reason) = tunnel::forward(&conn, dev).await {
+        tracing::info!(%remote, reason = %format!("{reason:#}"), "tunnel fermé");
+    }
     Ok(())
 }
