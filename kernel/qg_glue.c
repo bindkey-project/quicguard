@@ -11,6 +11,13 @@
 
 #include "qg_glue.h"
 
+/* Per-interface state, stored right after struct net_device (netdev_priv()). */
+struct qg_priv {
+	struct socket __rcu *sock;	/* tunnel socket, NULL when there is none */
+	__be32 peer_ip;			/* tunnel peer, 0 = none */
+	__be16 peer_port;
+};
+
 /* Called for every packet the IP stack sends on qg0. Drop it for now. */
 static netdev_tx_t qg_xmit(struct sk_buff *skb, struct net_device *dev)
 {
@@ -32,14 +39,19 @@ static void qg_setup(struct net_device *dev)
 	dev->mtu = 1400;
 }
 
-int qg_netdev_create(struct net_device **out)
+int qg_netdev_create(u32 peer_ip, u16 peer_port, struct net_device **out)
 {
 	struct net_device *dev;
+	struct qg_priv *priv;
 	int err;
 
-	dev = alloc_netdev(0, "qg%d", NET_NAME_ENUM, qg_setup);
+	dev = alloc_netdev(sizeof(struct qg_priv), "qg%d", NET_NAME_ENUM, qg_setup);
 	if (!dev)
 		return -ENOMEM;
+
+	priv = netdev_priv(dev);
+	priv->peer_ip = htonl(peer_ip);
+	priv->peer_port = htons(peer_port);
 
 	err = register_netdev(dev);
 	if (err) {
@@ -120,11 +132,23 @@ int qg_udp_create(u16 port, struct net_device *dev, struct socket **out)
 		return err;
 
 	setup_udp_tunnel_sock(&init_net, sock->sk, &tun_cfg);
+	rcu_assign_pointer(((struct qg_priv *)netdev_priv(dev))->sock, sock);
 	*out = sock;
 	return 0;
 }
 
 void qg_udp_destroy(struct socket *sock)
 {
+	struct net_device *dev;
+
+	rcu_read_lock();
+	dev = rcu_dereference_sk_user_data(sock->sk);
+	rcu_read_unlock();
+
+	/* Stop qg_xmit() from using the socket, and wait for running calls. */
+	if (dev) {
+		RCU_INIT_POINTER(((struct qg_priv *)netdev_priv(dev))->sock, NULL);
+		synchronize_net();
+	}
 	udp_tunnel_sock_release(sock->sk);
 }

@@ -18,7 +18,7 @@ pub mod engine {
 
 // Functions provided by qg_glue.c; must match qg_glue.h exactly.
 unsafe extern "C" {
-    fn qg_netdev_create(out: *mut *mut bindings::net_device) -> c_int;
+    fn qg_netdev_create(peer_ip: u32, peer_port: u16, out: *mut *mut bindings::net_device) -> c_int;
     fn qg_netdev_destroy(dev: *mut bindings::net_device);
     fn qg_udp_create(port: u16, dev: *mut bindings::net_device, out: *mut *mut c_void) -> c_int;
     fn qg_udp_destroy(sock: *mut c_void);
@@ -48,10 +48,10 @@ module! {
 struct NetDev(*mut bindings::net_device);
 
 impl NetDev {
-    fn new() -> Result<Self> {
+    fn new(peer_ip: u32, peer_port: u16) -> Result<Self> {
         let mut dev = ptr::null_mut();
         // SAFETY: `dev` is a valid place where the C side writes the new pointer.
-        to_result(unsafe { qg_netdev_create(&mut dev) })?;
+        to_result(unsafe { qg_netdev_create(peer_ip, peer_port, &mut dev) })?;
         Ok(NetDev(dev))
     }
 }
@@ -103,11 +103,12 @@ struct QuicGuard {
 
 impl kernel::Module for QuicGuard {
     fn init(_module: &'static ThisModule) -> Result<Self> {
-        let netdev = NetDev::new()?;
-        let udp = UdpSocket::new(QG_PORT, &netdev)?; // on error, `netdev` is dropped automatically
-
         let peer_ip = module_parameters::peer_ip.value();
         let peer_port = module_parameters::peer_port.value();
+
+        let netdev = NetDev::new(peer_ip, peer_port)?;
+        let udp = UdpSocket::new(QG_PORT, &netdev)?; // on error, `netdev` is dropped automatically
+
         pr_info!(
             "loaded QuicGuard, listening on UDP {}, peer {}.{}.{}.{}:{}\n",
             QG_PORT,
