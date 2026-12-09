@@ -46,16 +46,28 @@ fn server_config(args: &ServerArgs) -> Result<quinn::ServerConfig> {
     tls.key_log = Arc::new(rustls::KeyLogFile::new());
 
     let tls = QuicServerConfig::try_from(tls)?;
-    Ok(quinn::ServerConfig::with_crypto(Arc::new(tls)))
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls));
+    config.transport_config(quic::transport_config());
+    Ok(config)
 }
 
-/// Termine le handshake d'un client puis attend la fin de la connexion.
+/// Termine le handshake d'un client puis renvoie chaque datagramme reçu (écho).
 async fn handle_connection(incoming: quinn::Incoming) -> Result<()> {
     let remote = incoming.remote_address();
     let conn = incoming.await?;
     tracing::info!(%remote, "client connecté");
 
-    let reason = conn.closed().await;
+    // read_datagram() échoue quand la connexion se ferme : l'erreur est la raison.
+    let reason = loop {
+        match conn.read_datagram().await {
+            Ok(datagram) => {
+                tracing::info!(%remote, len = datagram.len(), "datagramme reçu, renvoi en écho");
+                conn.send_datagram(datagram)?;
+            }
+            Err(reason) => break reason,
+        }
+    };
+
     tracing::info!(%remote, %reason, "client déconnecté");
     Ok(())
 }
