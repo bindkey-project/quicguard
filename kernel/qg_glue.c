@@ -31,7 +31,6 @@ static netdev_tx_t qg_xmit(struct sk_buff *skb, struct net_device *dev)
 		.daddr = priv->peer_ip,
 		.flowi4_proto = IPPROTO_UDP,
 	};
-	unsigned int len = skb->len;
 	struct socket *sock;
 	struct rtable *rt;
 
@@ -64,8 +63,6 @@ static netdev_tx_t qg_xmit(struct sk_buff *skb, struct net_device *dev)
 			    inet_sk(sock->sk)->inet_sport, priv->peer_port,
 			    false, false, 0);
 
-	DEV_STATS_INC(dev, tx_packets);
-	DEV_STATS_ADD(dev, tx_bytes, len);
 	return NETDEV_TX_OK;
 
 drop:
@@ -85,6 +82,7 @@ static void qg_setup(struct net_device *dev)
 	dev->type = ARPHRD_NONE;
 	dev->flags = IFF_POINTOPOINT | IFF_NOARP;
 	dev->mtu = 1400;
+	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 }
 
 int qg_netdev_create(u32 peer_ip, u16 peer_port, struct net_device **out)
@@ -149,8 +147,7 @@ static int qg_udp_rcv(struct sock *sk, struct sk_buff *skb)
 	skb->pkt_type = PACKET_HOST;
 	skb->ip_summed = CHECKSUM_NONE;
 
-	DEV_STATS_INC(dev, rx_packets);
-	DEV_STATS_ADD(dev, rx_bytes, skb->len);
+	dev_sw_netstats_rx_add(dev, skb->len);
 	netif_rx(skb);
 	return 0;
 
