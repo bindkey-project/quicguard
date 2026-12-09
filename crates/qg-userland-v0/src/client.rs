@@ -6,14 +6,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use ipnet::Ipv4Net;
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::CertificateDer;
 
 use crate::cli::ClientArgs;
-use crate::quic;
+use crate::{quic, tun};
 
 /// Délai maximal pour recevoir l'écho du serveur.
 const ECHO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Adresse TUN du client, fixe pour l'instant : au jalon 2, elle viendra d'ADDRESS_ASSIGN.
+const TUN_ADDR: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 2), 24);
 
 pub async fn run(args: ClientArgs) -> Result<()> {
     let config = client_config(&args)?;
@@ -35,6 +39,13 @@ pub async fn run(args: ClientArgs) -> Result<()> {
     tracing::info!(rtt = ?conn.rtt(), max_datagram_size, "connexion QUIC établie");
 
     echo_test(&conn).await?;
+
+    let tun = tun::create(TUN_ADDR)?;
+    tracing::info!("en attente de paquets, Ctrl-C pour quitter");
+    tokio::select! {
+        res = tun::log_packets(&tun) => res?,
+        _ = tokio::signal::ctrl_c() => tracing::info!("arrêt demandé"),
+    }
 
     // Fermeture propre : code applicatif 0 = "pas d'erreur".
     conn.close(quinn::VarInt::from_u32(0), b"bye");

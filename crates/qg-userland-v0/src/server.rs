@@ -3,12 +3,12 @@
 use std::fs;
 use std::sync::Arc;
 
+use crate::cli::ServerArgs;
+use crate::{quic, tun};
 use anyhow::{Context, Result};
+use ipnet::Ipv4Net;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-
-use crate::cli::ServerArgs;
-use crate::quic;
 
 pub async fn run(args: ServerArgs) -> Result<()> {
     let config = server_config(&args)?;
@@ -16,6 +16,19 @@ pub async fn run(args: ServerArgs) -> Result<()> {
         .with_context(|| format!("écoute impossible sur {}", args.listen))?;
 
     tracing::info!(listen = %endpoint.local_addr()?, pool = %args.pool, "serveur en écoute");
+
+    // Le serveur prend la première adresse du pool (10.0.0.1 pour 10.0.0.0/24).
+    let tun_ip = args
+        .pool
+        .hosts()
+        .next()
+        .context("pool d'adresses trop petit")?;
+    let tun = tun::create(Ipv4Net::new(tun_ip, args.pool.prefix_len())?)?;
+    tokio::spawn(async move {
+        if let Err(e) = tun::log_packets(&tun).await {
+            tracing::warn!(error = %e, "lecture TUN arrêtée");
+        }
+    });
 
     while let Some(incoming) = endpoint.accept().await {
         tokio::spawn(async move {

@@ -7,6 +7,7 @@ mod server;
 use anyhow::Result;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
+mod tun;
 
 use crate::cli::{Cli, Command};
 
