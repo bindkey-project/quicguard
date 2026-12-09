@@ -9,6 +9,11 @@ use kernel::{bindings, error::to_result, prelude::*};
 #[path = "../crates/qg-engine/src"]
 pub mod engine {
     pub mod crypto;
+    pub mod error;
+    pub mod header;
+    pub mod pn;
+    pub mod protect;
+    pub mod varint;
 }
 
 // Functions provided by qg_glue.c; must match qg_glue.h exactly.
@@ -27,6 +32,17 @@ module! {
     authors: ["QuicGuard team"],
     description: "QuicGuard MASQUE VPN data path",
     license: "GPL",
+
+    params: {
+        peer_ip: u32 {
+            default: 0,
+            description: "Tunnel peer IPv4 address as a hex integer, e.g 0x0a00020a for 10.0.2.10 (0 = none)",
+        },
+        peer_port: u16 {
+            default: 443,
+            description: "Tunnel peer UDP port",
+        },
+    },
 }
 
 struct NetDev(*mut bindings::net_device);
@@ -86,7 +102,18 @@ impl kernel::Module for QuicGuard {
     fn init(_module: &'static ThisModule) -> Result<Self> {
         let netdev = NetDev::new()?;
         let udp = UdpSocket::new(QG_PORT)?; // on error, `netdev` is dropped automatically
-        pr_info!("loaded QuicGuard, listening on UDP {}\n", QG_PORT);
+        
+        let peer_ip = module_parameters::peer_ip.value();
+        let peer_port = module_parameters::peer_port.value();
+        pr_info!(
+            "loaded QuicGuard, listening on UDP {}, peer {}.{}.{}.{}:{}\n", 
+            QG_PORT,
+            peer_ip >> 24,
+            (peer_ip >> 16) & 0xff,
+            (peer_ip >> 8) & 0xff,
+            peer_ip & 0xff,
+            peer_port
+        );
 
         Ok(QuicGuard {
             _udp: udp,

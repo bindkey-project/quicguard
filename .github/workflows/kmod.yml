@@ -76,6 +76,8 @@ jobs:
       # The module creates qg0: show it to prove it loaded
       - name: Load module
         run: |
+          lab/vm/ssh.sh client \
+            'sudo insmod /tmp/quicguard.ko peer_ip=0x0a00020a && ip -br link show qg0'
           for vm in client router server; do
             lab/vm/ssh.sh "$vm" \
             'sudo insmod /tmp/quicguard.ko && ip -br link show qg0'
