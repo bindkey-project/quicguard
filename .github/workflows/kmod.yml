@@ -9,10 +9,10 @@ on:
       - "lab/vm/**"
       - "tests/kmod/**"
       - ".github/workflows/kmod.yml"
-  
+
 permissions:
   contents: read
-  
+
 jobs:
   kmod:
     runs-on: [self-hosted, qg-lab]
@@ -32,10 +32,10 @@ jobs:
 
       # Assign first: in echo "X=$(cmd)", a failing cmd is ignored
       - name: Build kernel (cached)
-        run: | 
+        run: |
           kdir="$(lab/kernel/build.sh)"
           echo "QG_KDIR=$kdir" >> "$GITHUB_ENV"
-        
+
       - name: Build module
         run: make -C kernel KDIR="$QG_KDIR"
 
@@ -43,7 +43,7 @@ jobs:
         run: modinfo kernel/quicguard.ko
 
       - name: Create work directory and SSH key
-        run: | 
+        run: |
           echo "QG_WORK_DIR=$RUNNER_TEMP/qg" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/qg"
           ssh-keygen -q -t ed25519 -N "" \
@@ -57,7 +57,7 @@ jobs:
         run: |
           export QG_KERNEL="$QG_KDIR/arch/x86/boot/bzImage"
           lab/vm/topo-up.sh
-      
+
       # Fails the job if a VM did not boot our kernel
       - name: Check kernel in VMs
         run: |
@@ -123,8 +123,20 @@ jobs:
         run: |
           for vm in client router server; do
             echo "== qg-$vm"
-            lab/vm/ssh.sh "$vm" 'sudo dmesg | sed -n "/cut here/,/end trace/p"' \
-            || true
+            lab/vm/ssh.sh "$vm" 'sudo dmesg | grep -i quicguard' || true
+            lab/vm/ssh.sh "$vm" \
+              'sudo dmesg | sed -n "/cut here/,/end trace/p"' || true
+          done
+
+      # A kernel WARNING, BUG or Oops fails the job, even if the ping passed
+      - name: Check for kernel warnings
+        run: |
+          for vm in client router server; do
+            if lab/vm/ssh.sh "$vm" \
+              'sudo dmesg | grep -q -e "cut here" -e "BUG:" -e "Oops"'; then
+              echo "::error::kernel warning on qg-$vm, see Show kernel log"
+              exit 1
+            fi
           done
 
       - name: Destroy topology

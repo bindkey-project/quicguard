@@ -46,8 +46,9 @@ Instead, `kernel/qg_glue.c` wraps the few C functions we need, and `kernel/qg_ma
 through an `unsafe extern "C"` block. The C layer stays as thin as possible: it only wraps kernel calls,
 and all logic stays in Rust.
 
-Current state: the module creates `qg0` (layer 3, `ARPHRD_NONE`, `POINTOPOINT,NOARP`) at load time,
-drops every packet sent to it, and removes it at unload time.
+Current state (A2 done): the module creates `qg0`, opens a kernel UDP socket on port 443, and carries
+IPv4 packets between two peers in plain UDP (no encryption yet). A real `ping` goes through the tunnel
+in CI. See [section 8](#8-side-a-status-and-implementation-notes) for the details.
 
 ## 3. The contract (engine API)
 
@@ -215,6 +216,17 @@ cargo build -p qg-engine --target x86_64-unknown-none
 ```
 
 - `cargo clippy -p qg-engine` and `cargo fmt --check` must be clean.
+- Check rule 3 in the real kernel build: the compiler sometimes keeps a panic path that the source
+  does not show (for example `copy_from_slice` when it cannot prove both lengths are equal).
+  In the module build, such a path shows up as an `objtool` warning ("falls through to next function"),
+  and in the object file as a call to a `*panic*` or `*_fail` function:
+
+  ```bash
+  make -C kernel clean && make -C kernel
+  objdump -dr kernel/quicguard.o | grep -E 'panic|fail'    # only __stack_chk_fail is expected
+  ```
+
+  This is how issue #31 (`varint::encode`) was found and checked.
 
 ### Scope, in order
 
@@ -238,6 +250,11 @@ with `#[path]` in `kernel/qg_main.rs`:
 #[path = "../crates/qg-engine/src"]
 pub mod engine {
     pub mod crypto;
+    pub mod error;
+    pub mod header;
+    pub mod pn;
+    pub mod protect;
+    pub mod varint;
     // one `pub mod` line per file of the engine
 }
 ```
@@ -255,6 +272,9 @@ every `pub` item.
 
 **Status: validated in step A1.** `crypto.rs` compiles inside the module, and the only errors were missing
 doc comments in the engine (now rule 9 of [section 4](#4-side-b-rules-qg-engine)).
+Since then, every B1 and B2 file (`error`, `header`, `pn`, `protect`, `varint`) is built into the module
+by the `kmod` CI job, so a side B change that breaks the kernel build is caught on every push to `kernel/`.
+The engine is compiled in but not called yet: that is step A4.
 
 ## 6. Side A rules (`kernel/`)
 
@@ -272,12 +292,12 @@ doc comments in the engine (now rule 9 of [section 4](#4-side-b-rules-qg-engine)
 
 ### Scope, in order
 
-| Step | Content |
-|---|---|
-| A1 | Build a skeleton `qg-engine` inside the module (validates [section 5](#5-how-the-engine-gets-into-the-module)) |
-| A2 | Kernel UDP socket on port 443 (`udp_sock_create` + `setup_udp_tunnel_sock` with an `encap_rcv` callback, as WireGuard does), plumbed to `qg0` with plain UDP, no encryption |
-| A3 | `PacketKey` and `HeaderKey` implemented with the kernel crypto API, tested in the VM against the RFC 9001 A.2 vectors |
-| A4 | **Integration** with B3: `qg0 → encapsulate → UDP` and back |
+| Step | Content | Status |
+|---|---|---|
+| A1 | Build a skeleton `qg-engine` inside the module (validates [section 5](#5-how-the-engine-gets-into-the-module)) | ✅ Done |
+| A2 | Kernel UDP socket on port 443 (`udp_sock_create` + `setup_udp_tunnel_sock` with an `encap_rcv` callback, as WireGuard does), plumbed to `qg0` with plain UDP, no encryption | ✅ Done, ping through the tunnel in CI |
+| A3 | `PacketKey` and `HeaderKey` implemented with the kernel crypto API, tested in the VM against the RFC 9001 A.2 vectors | Next |
+| A4 | **Integration** with B3: `qg0 → encapsulate → UDP` and back | Waits for A3 + B3 |
 
 ## 7. Milestone and collaboration
 
@@ -293,6 +313,171 @@ Collaboration rules:
 3. **One branch per feature and short pull requests**: `feat/kmod-udp-socket`, `feat/engine-short-header`…
 4. **The engine never waits for the kernel:** side B can finish B1–B4 with `cargo test` only.
    Side A can work against an engine stub until B3 is ready.
+
+## 8. Side A: status and implementation notes
+
+Status after A2: an **unencrypted IP-over-UDP tunnel**. Two lab VMs ping each other through `qg0`,
+across the router VM, and the whole test runs in CI. The QUIC engine is compiled into the module
+but not called yet.
+
+### 8.1 Files
+
+| File | Content |
+|---|---|
+| `kernel/Kbuild` | `obj-m := quicguard.o`, `quicguard-y := qg_main.o qg_glue.o`: one module built from one Rust and one C object |
+| `kernel/qg_main.rs` | Module entry: parameters, RAII types `NetDev` and `UdpSocket`, `init`/`drop`, and the engine pulled in with `#[path]` |
+| `kernel/qg_glue.h` | The contract between Rust and C: the only C functions Rust may call |
+| `kernel/qg_glue.c` | The C layer: `qg0` (setup, `ndo_start_xmit`), the kernel UDP socket and its receive callback |
+| `kernel/qg-vm.config` | Kernel config fragment for the CI VMs (adds `CONFIG_WIREGUARD=y`, see [8.6](#86-pitfalls-met-so-far)) |
+| `.github/workflows/kmod.yml` | CI: build the kernel (cached) and the module, boot 3 VMs, load, ping, unload, check the kernel log |
+| `tests/kmod/inner_ping.py` | Sends one hand-made ICMP echo inside UDP: tests the receive path alone, without the send path |
+
+C functions exposed to Rust (`qg_glue.h`):
+
+| Function | Role |
+|---|---|
+| `qg_netdev_create(peer_ip, peer_port, &dev)` | Allocates and registers `qg0` with room for `struct qg_priv`, stores the peer |
+| `qg_netdev_destroy(dev)` | `unregister_netdev` + `free_netdev` |
+| `qg_udp_create(port, dev, &sock)` | Kernel UDP socket on `port`, receive callback `qg_udp_rcv`, `qg0` attached in `sk_user_data`, socket published in `qg_priv` |
+| `qg_udp_destroy(sock)` | Unpublishes the socket, waits for running senders (`synchronize_net`), releases it |
+
+Module parameters (temporary, until the daemon configures the peer over netlink): `peer_ip` as a hex
+integer (`0x0a00020a` = 10.0.2.10, `0` = no peer) and `peer_port` (default 443). Rust-for-Linux 7.3.4
+module parameters only support integers and booleans, not strings.
+
+### 8.2 Lifetimes and ordering
+
+`QuicGuard` owns two RAII values, each with its own `Drop`:
+
+```
+insmod: NetDev::new()  →  UdpSocket::new(&netdev)       (qg0 first: the socket points to it)
+rmmod:  drop _udp      →  drop _netdev                   (fields drop in declaration order)
+```
+
+- The socket keeps a **raw pointer to `qg0`** (`sk_user_data`), so `qg0` must exist before the socket
+  and outlive it. The field order in `struct QuicGuard` guarantees it.
+- If `UdpSocket::new` fails (port already in use…), the `?` returns from `init` and Rust drops the
+  `NetDev` that was already created: no leak, no manual cleanup path.
+- `bindings::socket` is not FFI-safe for Rust (it contains a `lockdep_map`), so Rust holds the socket as
+  an opaque `*mut c_void`. Rust never dereferences it; it only hands it back to C.
+
+### 8.3 Receive path
+
+`qg_udp_rcv(sk, skb)` is the `encap_rcv` callback. The kernel calls it in softirq context for every
+datagram on port 443, after checking the UDP checksum, with `skb->data` on the UDP header:
+
+1. `rcu_dereference_sk_user_data(sk)` gives `qg0`.
+2. `pskb_pull` strips the 8-byte UDP header.
+3. `skb_reset_network_header` + `pskb_network_may_pull(sizeof(struct iphdr))` + `version == 4`:
+   never read a header from the network before checking that it is there.
+4. `skb_scrub_packet` forgets the outer packet (route, conntrack, mark), then `skb->dev = qg0`,
+   `protocol = ETH_P_IP`, `pkt_type = PACKET_HOST`, `ip_summed = CHECKSUM_NONE` (the stack checks the
+   inner checksums; with AEAD this can become `CHECKSUM_UNNECESSARY`, as in WireGuard).
+5. `dev_sw_netstats_rx_add`, then `netif_rx`: the packet now belongs to the IP stack.
+
+Returning `0` means "consumed": on every error path the callback frees the skb itself (`kfree_skb`).
+
+### 8.4 Send path
+
+The IP stack calls `qg_xmit(skb, qg0)` (`ndo_start_xmit`) for every packet routed to `qg0`, with
+bottom halves disabled and under `rcu_read_lock_bh()`:
+
+1. Only IPv4 and only with a peer; anything else is dropped. The 2 `TX dropped` seen on each end in CI
+   are most likely the IPv6 multicast packets the kernel sends when `qg0` goes up.
+2. `rcu_dereference_bh(priv->sock)`: the socket may be going away during `rmmod`.
+3. `ip_route_output_key` finds the route to the peer. A route that goes back through `qg0` is
+   dropped, otherwise every packet would be wrapped again forever.
+4. `skb_cow_head` guarantees 28 bytes of headroom for the outer IPv4 + UDP headers.
+5. `udp_tunnel_xmit_skb` (the same helper as WireGuard's `send4`) adds UDP (with checksum: a zero
+   UDP checksum would be an easy DPI fingerprint) and IPv4, and sends. The route reference goes with
+   the skb; on error paths we release it with `ip_rt_put`.
+
+`qg_xmit` always returns `NETDEV_TX_OK`, also when it drops: `NETDEV_TX_BUSY` would make the stack
+retry the same packet.
+
+**Concurrency.** `struct qg_priv` (in `netdev_priv(qg0)`) holds `struct socket __rcu *sock`.
+`qg_udp_create` publishes it with `rcu_assign_pointer`, and `qg_udp_destroy` sets it to `NULL` and calls
+`synchronize_net()` before releasing the socket, so a `qg_xmit` running on another CPU never uses a
+freed socket.
+
+### 8.5 CI test (`kmod.yml`)
+
+```
+client  qg0 10.99.0.1, peer 10.0.2.10 ── qg-net-a ── router ── qg-net-b ── server  qg0 10.99.0.2, peer 10.0.1.10
+```
+
+1. Build the module against the cached CI kernel, boot the 3 VMs on it, check `uname -r`.
+2. `insmod` with `peer_ip` on the client and the server (the router loads it without a peer).
+3. Check the socket (`ss -uln`), configure `qg0` on both ends, then `ping -c 3` in both directions.
+4. `ip -s link show qg0` on both ends (always shown, even after a failure).
+5. `rmmod` everywhere, show the module's `dmesg` lines and any kernel warning block.
+6. **Fail the job if `dmesg` contains `cut here`, `BUG:` or `Oops`**, even if the ping passed.
+
+### 8.6 Pitfalls met so far
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `error: no previous prototype` on a C function | `-Wmissing-prototypes` + `CONFIG_WERROR` | Declare every non-`static` function in `qg_glue.h` |
+| `missing documentation for a variant` in engine code | `-Wmissing_docs` in the kernel Rust flags | Rule 9 of [section 4](#4-side-b-rules-qg-engine) |
+| `modpost: udp_sock_create4 undefined` | `CONFIG_NET_UDP_TUNNEL` is off, and it is a **hidden** option (no prompt): it is only enabled by a `select` | `CONFIG_WIREGUARD=y` selects it (and gives the WireGuard baseline for benchmarks) |
+| `extern block uses type lockdep_map, which is not FFI-safe` | `bindings::socket` in an `extern "C"` signature | Opaque `*mut c_void` |
+| `objtool: ... falls through to next function` | A panic path kept by the compiler (`copy_from_slice` length check) | See "Testing" in [section 4](#4-side-b-rules-qg-engine), issue #31 |
+| `vng` loads an old `.ko` after a rebuild | The guest caches the shared file (virtiofs) | `echo 3 > /proc/sys/vm/drop_caches` before `insmod` |
+
+#### The `iptunnel_xmit` warning: a test that passes is not a test that is clean
+
+The first version of the send path passed the CI: 3/3 pings in both directions. But each VM's log
+contained two lines with our module name:
+
+```
+Modules linked in: quicguard(O)
+ qg_xmit+0x20d/0x230 [quicguard]
+```
+
+These lines are part of a kernel stack trace. Printing the whole block between `cut here` and
+`end trace` showed the real message:
+
+```
+WARNING: ./include/net/ip_tunnels.h:696 at iptunnel_xmit+0x252/0x300
+ udp_tunnel_xmit_skb+0xf2/0x110
+ qg_xmit+0x20d/0x230 [quicguard]
+```
+
+After sending, `udp_tunnel_xmit_skb` calls `iptunnel_xmit_stats()`, which updates the TX counters of
+`skb->dev` (`qg0`) **itself**, and requires the device to use per-CPU statistics:
+
+```c
+if (dev->pcpu_stat_type == NETDEV_PCPU_STAT_DSTATS) { ...; return; }
+if (dev->pcpu_stat_type == NETDEV_PCPU_STAT_TSTATS) { ...; return; }
+pr_err_once("iptunnel_xmit_stats pcpu_stat_type=%d\n", dev->pcpu_stat_type);
+WARN_ON_ONCE(1);
+```
+
+`qg0` declared no type, so the first packet triggered the warning. `WARN_ON_ONCE` only fires once,
+and the packet was still sent, which is why the ping worked and nothing failed.
+
+The fix is the one WireGuard uses (`drivers/net/wireguard/device.c`):
+
+- `dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS` in `qg_setup`. The core allocates the per-CPU
+  counters at `register_netdev`.
+- `qg_xmit` no longer counts successful packets (the tunnel helper does; counting them too would count
+  every packet twice). Drops still go to `dev->stats` (`DEV_STATS_INC(dev, tx_dropped)`), and the core adds
+  both sources when the counters are read (`dev_get_tstats64`).
+- The receive path uses `dev_sw_netstats_rx_add` to count in the same per-CPU counters.
+
+Per-CPU counters are also the right choice for performance: with `DEV_STATS_INC`, every CPU increments
+the same atomic counter, which becomes a contention point at hundreds of thousands of packets per
+second. With per-CPU counters each CPU writes its own, and they are only summed when someone reads them.
+The first ping went from 51 ms to under 1 ms, because the kernel no longer printed a stack trace on the
+serial console during that first packet.
+
+Two lessons for the rest of the project:
+
+- **A green test is not enough**: the kernel can report a bug without crashing and without breaking the
+  test. That is why the CI job now fails on any `cut here`, `BUG:` or `Oops` in `dmesg`.
+- **Reusing a kernel helper means meeting its expectations.** `udp_tunnel_xmit_skb` is a tunnel helper,
+  and it assumes the device behaves like a tunnel device. When a helper is new to us, read how
+  WireGuard or VXLAN set up their device before using it.
 
 ## References
 
