@@ -74,38 +74,42 @@ jobs:
             < kernel/quicguard.ko
           done
 
-      # The client gets the server as its tunnel peer (10.0.2.10)
+      # Each tunnel end gets the other one as its peer.
       - name: Load module
         run: |
           lab/vm/ssh.sh client \
             'sudo insmod /tmp/quicguard.ko peer_ip=0x0a00020a && ip -br link show qg0'
-          for vm in router server; do
-            lab/vm/ssh.sh "$vm" \
+          lab/vm/ssh.sh server \
+            'sudo insmod /tmp/quicguard.ko peer_ip=0x0a00010a && ip -br link show qg0'
+          lab/vm/ssh.sh router \
             'sudo insmod /tmp/quicguard.ko && ip -br link show qg0'
-          done
 
       # The module opens a kernel UDP socket on port 443
       - name: Check UDP socket
         run: lab/vm/ssh.sh server 'ss -uln | grep ":443"'
 
-      # Server end of the tunnel: qg0 up with 10.99.0.2/24
-      - name: Configure qg0 on server
+      # Tunnel addresses: client 10.99.0.1, server 10.99.0.2
+      - name: Configure qg0
         run: |
+          lab/vm/ssh.sh client \
+            'sudo ip addr add 10.99.0.1/24 dev qg0 && sudo ip link set qg0 up'
           lab/vm/ssh.sh server \
             'sudo ip addr add 10.99.0.2/24 dev qg0 && sudo ip link set qg0 up'
 
-      # Hand-made ping 10.99.0.1 -> 10.99.0.2, wrapped in UDP, from the client:
-      # the server must receive it on qg0 and its IP stack must accept it
-      - name: Receive a tunnelled packet on server
+      # A real ping through the tunnel, both directions
+      - name: Ping through the tunnel
         run: |
-          lab/vm/ssh.sh client 'python3 - 10.0.2.10 10.99.0.1 10.99.0.2' \
-            < tests/kmod/inner_ping.py
-          sleep 1
-          lab/vm/ssh.sh server '
-            rx=$(cat /sys/class/net/qg0/statistics/rx_packets)
-            echos=$(nstat -az IcmpInEchos | awk "/IcmpInEchos/ { print \$2 }")
-            echo "qg0 rx_packets=$rx IcmpInEchos=$echos"
-            test "$rx" -ge 1 && test "$echos" -ge 1'
+          lab/vm/ssh.sh client 'ping -c 3 -W 2 10.99.0.2'
+          lab/vm/ssh.sh server 'ping -c 3 -W 2 10.99.0.1'
+
+      # Show the qg0 counters on both ends
+      - name: Show qg0 statistics
+        if: always()
+        run: |
+          for vm in client server; do
+            echo "== qg-$vm"
+            lab/vm/ssh.sh "$vm" 'ip -s link show qg0' || true
+          done
 
       - name: Unload module
         run: |

@@ -7,6 +7,7 @@
 #include <linux/ip.h>
 #include <linux/netdevice.h>
 #include <linux/printk.h>
+#include <net/route.h>
 #include <net/udp_tunnel.h>
 
 #include "qg_glue.h"
@@ -18,9 +19,56 @@ struct qg_priv {
 	__be16 peer_port;
 };
 
-/* Called for every packet the IP stack sends on qg0. Drop it for now. */
+/*
+ * Called for every packet the IP stack sends on qg0, with bottom halves
+ * disabled and under rcu_read_lock_bh(): no sleeping.
+ * Wrap the IPv4 packet in UDP and send it to the tunnel peer.
+ */
 static netdev_tx_t qg_xmit(struct sk_buff *skb, struct net_device *dev)
 {
+	struct qg_priv *priv = netdev_priv(dev);
+	struct flowi4 fl4 = {
+		.daddr = priv->peer_ip,
+		.flowi4_proto = IPPROTO_UDP,
+	};
+	unsigned int len = skb->len;
+	struct socket *sock;
+	struct rtable *rt;
+
+	if (skb->protocol != htons(ETH_P_IP) || !priv->peer_ip)
+		goto drop;
+
+	sock = rcu_dereference_bh(priv->sock);
+	if (!sock)
+		goto drop;
+
+	rt = ip_route_output_key(dev_net(dev), &fl4);
+	if (IS_ERR(rt))
+		goto drop;
+
+	/* A route to the peer through qg0 itself would loop forever. */
+	if (rt->dst.dev == dev) {
+		ip_rt_put(rt);
+		goto drop;
+	}
+
+	/* Make room for the outer IPv4 and UDP headers. */
+	if (skb_cow_head(skb, sizeof(struct iphdr) + sizeof(struct udphdr))) {
+		ip_rt_put(rt);
+		goto drop;
+	}
+
+	skb->ignore_df = 1;
+	udp_tunnel_xmit_skb(rt, sock->sk, skb, fl4.saddr, fl4.daddr, 0,
+			    ip4_dst_hoplimit(&rt->dst), 0,
+			    inet_sk(sock->sk)->inet_sport, priv->peer_port,
+			    false, false, 0);
+
+	DEV_STATS_INC(dev, tx_packets);
+	DEV_STATS_ADD(dev, tx_bytes, len);
+	return NETDEV_TX_OK;
+
+drop:
 	DEV_STATS_INC(dev, tx_dropped);
 	kfree_skb(skb);
 	return NETDEV_TX_OK;
