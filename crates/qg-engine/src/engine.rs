@@ -8,6 +8,7 @@ use super::error::Error;
 use super::header::{MAX_CID_LEN, ShortHeader};
 use super::pn::{MAX_PACKET_NUMBER, decode_pn, encode_pn};
 use super::protect::{apply_header_protection, build_nonce, remove_header_protection};
+use super::replay::ReplayWindow;
 use super::varint;
 
 const FRAME_PADDING: u64 = 0x00;
@@ -111,7 +112,7 @@ impl TxState {
 #[derive(Debug, Clone)]
 pub struct RxState {
     local_cid: ConnectionId,
-    largest_pn: Option<u64>,
+    replay: ReplayWindow,
     iv: [u8; NONCE_LEN],
     quarter_stream_id: u64,
 }
@@ -128,7 +129,7 @@ impl RxState {
         }
         Ok(Self {
             local_cid,
-            largest_pn: None,
+            replay: ReplayWindow::new(),
             iv,
             quarter_stream_id,
         })
@@ -136,7 +137,12 @@ impl RxState {
 
     /// Returns the largest authenticated packet number received so far.
     pub fn largest_pn(&self) -> Option<u64> {
-        self.largest_pn
+        self.replay.largest()
+    }
+
+    /// Encodes a QUIC ACK frame (type `0x02`) covering received packets.
+    pub fn encode_ack(&self, ack_delay: u64, out: &mut [u8]) -> Result<usize, Error> {
+        self.replay.encode_ack(ack_delay, out)
     }
 }
 
@@ -275,15 +281,13 @@ pub fn decapsulate<'a>(
     }
 
     // 3. Reconstruct full PN, compute nonce, and AEAD-open in place.
-    let full_pn = decode_pn(rx.largest_pn, hdr.truncated_pn, hdr.pn_len)?;
+    let full_pn = decode_pn(rx.replay.largest(), hdr.truncated_pn, hdr.pn_len)?;
+    rx.replay.check(full_pn)?;
     let nonce = build_nonce(&rx.iv, full_pn);
     let pt_len = key.open(&nonce, udp_payload, header_len)?;
 
     // 4. Packet is now authenticated: safe to update RX state.
-    rx.largest_pn = Some(match rx.largest_pn {
-        Some(cur) if cur >= full_pn => cur,
-        _ => full_pn,
-    });
+    rx.replay.accept(full_pn);
 
     let pt_end = header_len.checked_add(pt_len).ok_or(Error::Malformed)?;
     let plaintext = udp_payload
