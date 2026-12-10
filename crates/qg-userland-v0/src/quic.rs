@@ -14,11 +14,13 @@ const DATAGRAM_BUFFER: usize = 1024 * 1024;
 /// Intervalle des PING QUIC : garde la connexion vivante quand le tunnel est silencieux.
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
-/// Le provider crypto de rustls : `ring`, le même que quinn.
+/// Le fournisseur crypto de rustls : aws-lc-rs.
+///
+/// Avec la feature `prefer-post-quantum`, l'échange de clés TLS 1.3 préféré est l'hybride
+/// X25519MLKEM768 (X25519 classique + ML-KEM post-quantique).
 pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
-
 /// Paramètres de transport QUIC partagés par le client et le serveur.
 ///
 /// `datagram_receive_buffer_size(Some(..))` annonce le paramètre de transport

@@ -7,8 +7,10 @@ edition = "2024"
 license = "GPL-2.0-only"
 
 [workspace.dependencies]
-quinn = "0.11"
-rustls = "0.23"
+# Crypto : un seul fournisseur, aws-lc-rs (échange de clés post-quantique, mode FIPS possible).
+# Les features par défaut sont coupées pour que `ring` ne soit plus compilé du tout.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging"] }
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 qg-wire = { path = "crates/qg-wire" }
@@ -22,8 +24,7 @@ ipnet = "2"
 tun-rs = { version = "2", features = ["async"] }
 
 # Certificats de test (outil de développement)
-rcgen = "0.13"
-
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 [workspace.lints.clippy]
 unwrap_used = "warn"
 
