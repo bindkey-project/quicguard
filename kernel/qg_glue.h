@@ -13,4 +13,10 @@ void qg_netdev_destroy(struct net_device *dev);
 int qg_udp_create(u16 port, struct net_device *dev, struct socket **out);
 void qg_udp_destroy(struct socket *sock);
 
+struct qg_hp_key;
+
+int qg_hp_key_new(const u8 *raw_key, struct qg_hp_key **out);
+void qg_hp_key_free(struct qg_hp_key *hp);
+void qg_hp_mask(const struct qg_hp_key *hp, const u8 *sample, u8 *mask);
+
 #endif

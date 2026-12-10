@@ -5,6 +5,9 @@
 use core::{ffi::c_void, ptr};
 use kernel::{bindings, error::to_result, prelude::*};
 
+mod kcrypto;
+use kcrypto::selftest_header_key;
+
 /// QUIC packet engine, compiled from crates/qg-engine (see docs/kernel.md §5).
 #[path = "../crates/qg-engine/src"]
 pub mod engine {
@@ -103,6 +106,8 @@ struct QuicGuard {
 
 impl kernel::Module for QuicGuard {
     fn init(_module: &'static ThisModule) -> Result<Self> {
+        selftest_header_key()?;
+
         let peer_ip = module_parameters::peer_ip.value();
         let peer_port = module_parameters::peer_port.value();
 
