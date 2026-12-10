@@ -62,7 +62,7 @@ impl ReplayWindow {
             return Ok(());
         }
 
-        let diff = largest - pn;
+        let diff = largest.wrapping_sub(pn);
         if diff >= WINDOW_SIZE {
             return Err(Error::Replayed);
         }
@@ -86,13 +86,13 @@ impl ReplayWindow {
             Some(largest) if pn > largest => {
                 let old_block = largest >> 6;
                 let new_block = pn >> 6;
-                let block_diff = new_block - old_block;
+                let block_diff = new_block.wrapping_sub(old_block);
 
                 if block_diff >= RING_WORDS as u64 {
                     self.bitmap.fill(0);
                 } else {
                     for step in 1..=block_diff {
-                        let idx = ((old_block + step) as usize) & RING_MASK;
+                        let idx = (old_block.wrapping_add(step) as usize) & RING_MASK;
                         if let Some(word) = self.bitmap.get_mut(idx) {
                             *word = 0;
                         }
@@ -103,7 +103,7 @@ impl ReplayWindow {
                 self.largest = Some(pn);
             }
             Some(largest) => {
-                if largest - pn < WINDOW_SIZE {
+                if largest.wrapping_sub(pn) < WINDOW_SIZE {
                     self.set_bit(pn);
                 }
             }
@@ -121,14 +121,14 @@ impl ReplayWindow {
 
         // Scan backwards from `largest` to build Fisrt ACK Range + up to MAX_ACK_RANGES ranges.
         let scan_limit = largest.min(MAX_ACK_SCAN.min(WINDOW_SIZE - 1));
-        let min_pn = largest - scan_limit;
+        let min_pn = largest.wrapping_sub(scan_limit);
 
-        // 1. Fisrt ACK Range: continuous received packets below `largest`.
+        // 1. First ACK Range: contiguous received packets below `largest`.
         let mut cursor = largest;
         let mut first_range = 0u64;
-        while cursor > min_pn && self.is_set(cursor - 1) {
-            cursor -= 1;
-            first_range += 1;
+        while cursor > min_pn && self.is_set(cursor.wrapping_sub(1)) {
+            cursor = cursor.wrapping_sub(1);
+            first_range = first_range.wrapping_add(1);
         }
 
         // 2. Additional (gap, range_len) pairs for out-of-order / loss intervals.
@@ -136,11 +136,11 @@ impl ReplayWindow {
         let mut range_count = 0usize;
 
         while cursor > min_pn && range_count < MAX_ACK_RANGES {
-            // Count continuous missing packets.
+            // Count contiguous missing packets.
             let mut missing = 0u64;
-            while cursor > min_pn && !self.is_set(cursor - 1) {
-                cursor -= 1;
-                missing += 1;
+            while cursor > min_pn && !self.is_set(cursor.wrapping_sub(1)) {
+                cursor = cursor.wrapping_sub(1);
+                missing = missing.wrapping_add(1);
             }
             if cursor == min_pn || missing == 0 {
                 break;
@@ -148,9 +148,9 @@ impl ReplayWindow {
 
             // Count contiguous received packets in this range.
             let mut received = 0u64;
-            while cursor > min_pn && self.is_set(cursor - 1) {
-                cursor -= 1;
-                received += 1;
+            while cursor > min_pn && self.is_set(cursor.wrapping_sub(1)) {
+                cursor = cursor.wrapping_sub(1);
+                received = received.wrapping_add(1);
             }
             if received == 0 {
                 break;
@@ -158,8 +158,8 @@ impl ReplayWindow {
 
             // RFC 9000 §19.3.1: Gap = missing - 1, ACK Range Length = received - 1.
             if let Some(slot) = ranges.get_mut(range_count) {
-                *slot = (missing - 1, received - 1);
-                range_count += 1;
+                *slot = (missing.wrapping_sub(1), received.wrapping_sub(1));
+                range_count = range_count.wrapping_add(1);
             }
         }
 
