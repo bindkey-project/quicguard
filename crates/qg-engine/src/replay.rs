@@ -121,7 +121,7 @@ impl ReplayWindow {
 
         // Scan backwards from `largest` to build Fisrt ACK Range + up to MAX_ACK_RANGES ranges.
         let scan_limit = largest.min(MAX_ACK_SCAN.min(WINDOW_SIZE - 1));
-                let min_pn = largest.wrapping_sub(scan_limit);
+        let min_pn = largest.wrapping_sub(scan_limit);
 
         // 1. First ACK Range: contiguous received packets below `largest`.
         let mut cursor = largest;
