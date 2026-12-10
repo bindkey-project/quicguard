@@ -2,5 +2,6 @@
 /docs-test
 /weeklys
 /tests-ouiyam
+/certs
 /lab/ansible/host_vars/*.yml
 __pycache__/
