@@ -5,6 +5,7 @@
 #![no_std]
 
 pub mod crypto;
+pub mod engine;
 pub mod error;
 pub mod header;
 pub mod pn;
