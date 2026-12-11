@@ -23,7 +23,7 @@ const MAX_ACK_SCAN: u64 = 256;
 
 /// Fixed-size sliding anti-replay window.
 ///
-/// Tracks which packet numbers have been authenticated so duplicates and packets older than `WINDOX_SIZE` are rejected with `Error::Replayed`.
+/// Tracks which packet numbers have been authenticated so duplicates and packets older than `WINDOW_SIZE` are rejected with `Error::Replayed`.
 #[derive(Debug, Clone)]
 pub struct ReplayWindow {
     largest: Option<u64>,
@@ -74,7 +74,7 @@ impl ReplayWindow {
         Ok(())
     }
 
-    /// Records `pn` as received and adva,ces the sliding window if `pn` > largest.
+    /// Records `pn` as received and advances the sliding window if `pn` > largest.
     ///
     /// Must only called **after** AEAD authentication (`PacketKey::open`) has succeeded.
     pub fn accept(&mut self, pn: u64) {
@@ -119,7 +119,7 @@ impl ReplayWindow {
     pub fn encode_ack(&self, ack_delay: u64, out: &mut [u8]) -> Result<usize, Error> {
         let largest = self.largest.ok_or(Error::Malformed)?;
 
-        // Scan backwards from `largest` to build Fisrt ACK Range + up to MAX_ACK_RANGES ranges.
+        // Scan backwards from `largest` to build First ACK Range + up to MAX_ACK_RANGES ranges.
         let scan_limit = largest.min(MAX_ACK_SCAN.min(WINDOW_SIZE - 1));
         let min_pn = largest.wrapping_sub(scan_limit);
 

@@ -13,13 +13,15 @@ use super::varint;
 
 const FRAME_PADDING: u64 = 0x00;
 const FRAME_PING: u64 = 0x01;
+const FRAME_ACK: u64 = 0x02;
+const FRAME_ACK_ECN: u64 = 0x03;
 const FRAME_DATAGRAM_NO_LEN: u64 = 0x30;
 const FRAME_DATAGRAM_WITH_LEN: u64 = 0x31;
 
 ///MASQUE CONNECT-IP Context ID for raw packets.
 const CONNECT_IP_CONTEXT_ID: u64 = 0;
 
-/// Fixed-capacity QUIC COnnection ID (`0..=20` bytes, no heap allocation).
+/// Fixed-capacity QUIC Connection ID (`0..=20` bytes, no heap allocation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionId {
     bytes: [u8; MAX_CID_LEN],
@@ -151,10 +153,19 @@ impl RxState {
 pub enum Event<'a> {
     /// An inner IP packet to inject into `qg0`.
     IpPacket(&'a [u8]),
-    /// Frames the kernel data path does not handle (STREAm, NEW_CONNECTION_ID, CONNECTION_CLOSE, etc.): forward to the userspace daemon over netlink.
+    /// Frames the kernel data path does not handle (STREAM, NEW_CONNECTION_ID, CONNECTION_CLOSE, etc.): forward to the userspace daemon over netlink.
     ToDaemon(&'a [u8]),
     /// Nothing to do (PADDING/PING only).
     Nothing,
+}
+
+/// Result returned by [`decapsulate`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct DecapsulateResult<'a> {
+    /// Action to take on the decrypted payload (`IpPacket`, `ToDaemon`, or `Nothing`).
+    pub event: Event<'a>,
+    /// Largest acknowledged packet number from any `ACK` frame (`0x02`/`0x03`) in this packet. The caller forwards this to `TxState::set_largest_acked` under the TX lock.
+    pub largest_acked: Option<u64>,
 }
 
 /// Send path: wraps one IP packet into a protected QUIC 1-RTT packet.
@@ -216,7 +227,7 @@ pub fn encapsulate(
         return Err(Error::Malformed);
     }
 
-    // 2. Write optionnal leading PADDING, then DATAGRAM (0x30), QSID, COntext ID, IP packet.
+    // 2. Write optional leading PADDING, then DATAGRAM (0x30), QSID, Context ID, IP packet.
     let mut pos = header_len;
     if pad_len > 0 {
         let pad_end = pos.checked_add(pad_len).ok_or(Error::Malformed)?;
@@ -255,7 +266,7 @@ pub fn encapsulate(
     key.seal(&nonce, pkt, header_len)?;
     apply_header_protection(pkt, pn_offset, hp)?;
 
-    //4. Advance packet number only after everything succeded.
+    //4. Advance packet number only after everything succeeded.
     tx.next_pn = full_pn.checked_add(1).ok_or(Error::Malformed)?;
     Ok(total_len)
 }
@@ -266,7 +277,7 @@ pub fn decapsulate<'a>(
     udp_payload: &'a mut [u8],
     key: &impl PacketKey,
     hp: &impl HeaderKey,
-) -> Result<Event<'a>, Error> {
+) -> Result<DecapsulateResult<'a>, Error> {
     let pn_offset = 1usize
         .checked_add(rx.local_cid.len())
         .ok_or(Error::Malformed)?;
@@ -298,26 +309,41 @@ pub fn decapsulate<'a>(
 }
 
 /// Parses decrypted QUIC 1-RTT frames and extracts an HTTP/3 CONNECT-IP datagram if present.
-fn parse_frames(plaintext: &[u8], expected_qsid: u64) -> Result<Event<'_>, Error> {
+fn parse_frames(plaintext: &[u8], expected_qsid: u64) -> Result<DecapsulateResult<'_>, Error> {
     let mut pos = 0usize;
+    let mut largest_acked: Option<u64> = None;
 
     // Skip leading PADDING (0x00) and PING (0x01) frames.
     while let Some(rest) = plaintext.get(pos..) {
         if rest.is_empty() {
-            return Ok(Event::Nothing);
+            return Ok(DecapsulateResult {
+                event: Event::Nothing,
+                largest_acked,
+            });
         }
+
         let (frame_type, consumed) = varint::decode(rest)?;
+        let after_type = pos.checked_add(consumed).ok_or(Error::Malformed)?;
         match frame_type {
-            FRAME_PADDING | FRAME_PING => {
-                pos = pos.checked_add(consumed).ok_or(Error::Malformed)?;
+            FRAME_PADDING | FRAME_PING => pos = after_type,
+            FRAME_ACK | FRAME_ACK_ECN => {
+                let ack_buf = plaintext.get(after_type..).ok_or(Error::Malformed)?;
+                let (acked, ack_len) = parse_ack_frame(ack_buf, frame_type == FRAME_ACK_ECN)?;
+                largest_acked = Some(match largest_acked {
+                    Some(cur) if cur >= acked => cur,
+                    _ => acked,
+                });
+                pos = after_type.checked_add(ack_len).ok_or(Error::Malformed)?;
             }
             FRAME_DATAGRAM_NO_LEN => {
-                let dgram_start = pos.checked_add(consumed).ok_or(Error::Malformed)?;
-                let dgram = plaintext.get(dgram_start..).ok_or(Error::Malformed)?;
-                return parse_masque_datagram(dgram, expected_qsid, plaintext);
+                let dgram = plaintext.get(after_type..).ok_or(Error::Malformed)?;
+                let event = parse_masque_datagram(dgram, expected_qsid, plaintext)?;
+                return Ok(DecapsulateResult {
+                    event,
+                    largest_acked,
+                });
             }
             FRAME_DATAGRAM_WITH_LEN => {
-                let after_type = pos.checked_add(consumed).ok_or(Error::Malformed)?;
                 let rest_len = plaintext.get(after_type..).ok_or(Error::Malformed)?;
                 let (dgram_len_u64, len_bytes) = varint::decode(rest_len)?;
                 let dgram_len = usize::try_from(dgram_len_u64).map_err(|_| Error::Malformed)?;
@@ -326,15 +352,25 @@ fn parse_frames(plaintext: &[u8], expected_qsid: u64) -> Result<Event<'_>, Error
                 let dgram = plaintext
                     .get(dgram_start..dgram_end)
                     .ok_or(Error::Malformed)?;
-                return parse_masque_datagram(dgram, expected_qsid, plaintext);
+                let event = parse_masque_datagram(dgram, expected_qsid, plaintext)?;
+                return Ok(DecapsulateResult {
+                    event,
+                    largest_acked,
+                });
             }
             _ => {
-                return Ok(Event::ToDaemon(plaintext));
+                return Ok(DecapsulateResult {
+                    event: Event::ToDaemon(plaintext),
+                    largest_acked,
+                });
             }
         }
     }
 
-    Ok(Event::Nothing)
+    Ok(DecapsulateResult {
+        event: Event::Nothing,
+        largest_acked,
+    })
 }
 
 ///Parses an HTTP/3 MASQUE CONNECT-IP datagram payload (`Quarter Stream ID | Context ID | IP`).
@@ -356,6 +392,39 @@ fn parse_masque_datagram<'a>(
 
     let ip_packet = after_qsid.get(ctx_len..).ok_or(Error::Malformed)?;
     Ok(Event::IpPacket(ip_packet))
+}
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, Error> {
+    let rest = buf.get(*pos..).ok_or(Error::Malformed)?;
+    let (val, consumed) = varint::decode(rest)?;
+    *pos = pos.checked_add(consumed).ok_or(Error::Malformed)?;
+    Ok(val)
+}
+
+/// Parses the body of an ACK (`0x02`) or ACK_ECN (`0x03`).
+///  Returns `(largest_acknowledged, bytes_consumed)`.
+fn parse_ack_frame(buf: &[u8], has_ecn: bool) -> Result<(u64, usize), Error> {
+    let mut pos = 0usize;
+    let largest_acked = read_varint(buf, &mut pos)?;
+    let _ack_delay = read_varint(buf, &mut pos)?;
+    let range_count = read_varint(buf, &mut pos)?;
+    let _first_range = read_varint(buf, &mut pos)?;
+
+    // Each extra range takes at least 2 bytes (1B gap + 1B length).
+    if range_count > (buf.len() / 2) as u64 {
+        return Err(Error::Malformed);
+    }
+    for _ in 0..range_count {
+        let _gap = read_varint(buf, &mut pos)?;
+        let _range_len = read_varint(buf, &mut pos)?;
+    }
+    if has_ecn {
+        let _ect0 = read_varint(buf, &mut pos)?;
+        let _ect1 = read_varint(buf, &mut pos)?;
+        let _ecn_ce = read_varint(buf, &mut pos)?;
+    }
+
+    Ok((largest_acked, pos))
 }
 
 #[cfg(test)]
@@ -457,11 +526,18 @@ mod tests {
         let mut wire = [0u8; 128];
         let wire_len = encapsulate(&mut tx, &ip_pkt, &mut wire, &key, &hp)?;
         assert_eq!(tx.next_pn(), 2);
-        let event = decapsulate(&mut rx, &mut wire[..wire_len], &key, &hp)?;
-        assert_eq!(event, Event::IpPacket(&ip_pkt));
+        let res = decapsulate(&mut rx, &mut wire[..wire_len], &key, &hp)?;
+        assert_eq!(
+            res,
+            DecapsulateResult {
+                event: Event::IpPacket(&ip_pkt),
+                largest_acked: None,
+            }
+        );
         assert_eq!(rx.largest_pn(), Some(1));
         Ok(())
     }
+
     #[test]
     fn decapsulate_rejects_wrong_cid_and_tampering() -> Result<(), Error> {
         let (key, hp, iv) = test_keys()?;
@@ -487,19 +563,93 @@ mod tests {
         assert_eq!(rx_ok.largest_pn(), None);
         Ok(())
     }
+
+    #[test]
+    fn decapsulate_rejects_replayed_packet_and_encodes_ack() -> Result<(), Error> {
+        let (key, hp, iv) = test_keys()?;
+        let cid = ConnectionId::new(&[0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80])?;
+        let mut tx = TxState::new(cid, iv, 0, 1)?;
+        let mut rx = RxState::new(cid, iv, 0)?;
+
+        let ip_pkt = [0x45u8; 28];
+        let mut wire = [0u8; 128];
+        let len = encapsulate(&mut tx, &ip_pkt, &mut wire, &key, &hp)?;
+        let mut replay_copy = wire;
+
+        let res = decapsulate(&mut rx, &mut wire[..len], &key, &hp)?;
+        assert_eq!(res.event, Event::IpPacket(&ip_pkt));
+        assert_eq!(res.largest_acked, None);
+
+        assert_eq!(
+            decapsulate(&mut rx, &mut replay_copy[..len], &key, &hp),
+            Err(Error::Replayed)
+        );
+
+        let mut ack = [0u8; 16];
+        let ack_len = rx.encode_ack(0, &mut ack)?;
+        assert_eq!(&ack[..ack_len], &[0x02, 0x01, 0x00, 0x00, 0x00]);
+        Ok(())
+    }
+
     #[test]
     fn parse_frames_handles_ping_padding_datagram_len_and_daemon() -> Result<(), Error> {
         // PADDING + PING only -> Nothing
-        assert_eq!(parse_frames(&[0x00, 0x00, 0x01], 0)?, Event::Nothing);
+        assert_eq!(
+            parse_frames(&[0x00, 0x00, 0x01], 0)?,
+            DecapsulateResult {
+                event: Event::Nothing,
+                largest_acked: None,
+            }
+        );
         // STREAM frame (0x08) -> ToDaemon
         let stream_frame = [0x08, 0x00, 0x01, 0xaa];
         assert_eq!(
             parse_frames(&stream_frame, 0)?,
-            Event::ToDaemon(&stream_frame)
+            DecapsulateResult {
+                event: Event::ToDaemon(&stream_frame),
+                largest_acked: None,
+            }
         );
         // DATAGRAM with length (0x31): len=5, qsid=0, ctx=0, ip="abc"
         let dgram_with_len = [0x31, 0x05, 0x00, 0x00, b'a', b'b', b'c'];
-        assert_eq!(parse_frames(&dgram_with_len, 0)?, Event::IpPacket(b"abc"));
+        assert_eq!(
+            parse_frames(&dgram_with_len, 0)?,
+            DecapsulateResult {
+                event: Event::IpPacket(b"abc"),
+                largest_acked: None,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_frames_handles_ack_and_bundled_ack_datagram() -> Result<(), Error> {
+        // Standalone ACK (0x02): largest=10, delay=0, count=1, first=2, gap=1, len=1
+        let ack_only = [0x02, 0x0a, 0x00, 0x01, 0x02, 0x01, 0x01];
+        assert_eq!(
+            parse_frames(&ack_only, 0)?,
+            DecapsulateResult {
+                event: Event::Nothing,
+                largest_acked: Some(10),
+            }
+        );
+
+        // Bundled ACK_ECN (0x03) + DATAGRAM (0x30): largest=42, delay=5, count=0, first=3,
+        // ECN counts (1, 2, 3), then DATAGRAM (0x30, qsid=0, ctx=0, ip="ping")
+        let bundled = [
+            0x03, 0x2a, 0x05, 0x00, 0x03, 0x01, 0x02, 0x03, 0x30, 0x00, 0x00, b'p', b'i', b'n',
+            b'g',
+        ];
+        assert_eq!(
+            parse_frames(&bundled, 0)?,
+            DecapsulateResult {
+                event: Event::IpPacket(b"ping"),
+                largest_acked: Some(42),
+            }
+        );
+
+        // Truncated ACK is rejected
+        assert_eq!(parse_frames(&[0x02, 0x0a, 0x00], 0), Err(Error::Malformed));
         Ok(())
     }
 }
