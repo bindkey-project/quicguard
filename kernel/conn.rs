@@ -8,7 +8,7 @@
 use crate::engine::crypto::NONCE_LEN;
 use crate::engine::engine::{decapsulate, encapsulate, ConnectionId, Event, RxState, TxState};
 use crate::kcrypto::{KernelHeaderKey, KernelPacketKey};
-use kernel::prelude::*;
+use kernel::{new_spinlock, prelude::*, sync::SpinLock};
 
 /// Keys of one direction (RFC 9001 §5.1): AEAD key, IV and header protection key.
 struct DirectionKeys {
@@ -54,19 +54,36 @@ const SERVER_CID: [u8; 8] = *b"qgserver";
 /// Quarter stream ID of the CONNECT-IP request (stream 0).
 const QUARTER_STREAM_ID: u64 = 0;
 
-/// Engine state and keys of one tunnel connection.
+/// Send side: packet number state and the keys we encrypt with.
+struct TxSide {
+    state: TxState,
+    key: KernelPacketKey,
+    hp: KernelHeaderKey,
+}
+
+/// Receive side: replay window and the keys we decrypt with.
+struct RxSide {
+    state: RxState,
+    key: KernelPacketKey,
+    hp: KernelHeaderKey,
+}
+
+/// One tunnel connection, shared by the send path and the receive path.
+///
+/// One lock per direction: sending and receiving never wait for each other, except for the
+/// short `set_largest_acked` update. Both paths run with bottom halves disabled
+/// (`ndo_start_xmit` and the UDP receive softirq), so a plain spinlock is enough.
+#[pin_data]
 pub(crate) struct Conn {
-    tx: TxState,
-    tx_key: KernelPacketKey,
-    tx_hp: KernelHeaderKey,
-    rx: RxState,
-    rx_key: KernelPacketKey,
-    rx_hp: KernelHeaderKey,
+    #[pin]
+    tx: SpinLock<TxSide>,
+    #[pin]
+    rx: SpinLock<RxSide>,
 }
 
 impl Conn {
     /// Builds a connection from the hard-coded test keys, as the client or the server.
-    pub(crate) fn new_test(is_server: bool) -> Result<Self> {
+    pub(crate) fn new_test(is_server: bool) -> Result<Pin<KBox<Self>>> {
         let (tx_keys, rx_keys, local_cid, peer_cid) = if is_server {
             (
                 &SERVER_TO_CLIENT,
@@ -85,14 +102,45 @@ impl Conn {
         let peer_cid = ConnectionId::new(peer_cid).map_err(|_| EINVAL)?;
         let local_cid = ConnectionId::new(local_cid).map_err(|_| EINVAL)?;
 
-        Ok(Conn {
-            tx: TxState::new(peer_cid, tx_keys.iv, QUARTER_STREAM_ID, 0).map_err(|_| EINVAL)?,
-            tx_key: KernelPacketKey::new(&tx_keys.key)?,
-            tx_hp: KernelHeaderKey::new(&tx_keys.hp)?,
-            rx: RxState::new(local_cid, rx_keys.iv, QUARTER_STREAM_ID).map_err(|_| EINVAL)?,
-            rx_key: KernelPacketKey::new(&rx_keys.key)?,
-            rx_hp: KernelHeaderKey::new(&rx_keys.hp)?,
-        })
+        let tx = TxSide {
+            state: TxState::new(peer_cid, tx_keys.iv, QUARTER_STREAM_ID, 0).map_err(|_| EINVAL)?,
+            key: KernelPacketKey::new(&tx_keys.key)?,
+            hp: KernelHeaderKey::new(&tx_keys.hp)?,
+        };
+        let rx = RxSide {
+            state: RxState::new(local_cid, rx_keys.iv, QUARTER_STREAM_ID).map_err(|_| EINVAL)?,
+            key: KernelPacketKey::new(&rx_keys.key)?,
+            hp: KernelHeaderKey::new(&rx_keys.hp)?,
+        };
+
+        KBox::pin_init(
+            try_pin_init!(Conn {
+                tx <- new_spinlock!(tx, "qg_conn_tx"),
+                rx <- new_spinlock!(rx, "qg_conn_rx"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// Send path: wraps one IP packet into a QUIC packet written to `out`, returns its length.
+    pub(crate) fn encapsulate(&self, ip_packet: &[u8], out: &mut [u8]) -> Result<usize> {
+        let mut guard = self.tx.lock();
+        let tx = &mut *guard;
+        encapsulate(&mut tx.state, ip_packet, out, &tx.key, &tx.hp).map_err(|_| EINVAL)
+    }
+
+    /// Receive path: decrypts one QUIC packet in place and says what to do with it.
+    pub(crate) fn decapsulate<'a>(&self, packet: &'a mut [u8]) -> Result<Event<'a>> {
+        let result = {
+            let mut guard = self.rx.lock();
+            let rx = &mut *guard;
+            decapsulate(&mut rx.state, packet, &rx.key, &rx.hp).map_err(|_| EINVAL)?
+        }; // RX lock released here: the two locks are never held together.
+
+        if let Some(acked) = result.largest_acked {
+            self.tx.lock().state.set_largest_acked(acked);
+        }
+        Ok(result.event)
     }
 }
 
@@ -105,32 +153,25 @@ pub(crate) fn selftest_engine() -> Result {
         0x01, 0x0a, 0x63, 0x00, 0x02,
     ];
 
-    let mut client = Conn::new_test(false)?;
-    let mut server = Conn::new_test(true)?;
+    let client = Conn::new_test(false)?;
+    let server = Conn::new_test(true)?;
 
     // Heap buffers: the AEAD scatterlist cannot point to the stack (CONFIG_VMAP_STACK).
     let mut packet = KBox::new([0u8; 128], GFP_KERNEL)?;
     let mut copy = KBox::new([0u8; 128], GFP_KERNEL)?;
 
-    let len = encapsulate(
-        &mut client.tx,
-        &IP_PACKET,
-        &mut packet[..],
-        &client.tx_key,
-        &client.tx_hp,
-    )
-    .map_err(|_| EINVAL)?;
+    let len = client.encapsulate(&IP_PACKET, &mut packet[..])?;
     copy.copy_from_slice(&packet[..]);
 
     let delivered = match packet.get_mut(..len) {
         Some(pkt) => matches!(
-            decapsulate(&mut server.rx, pkt, &server.rx_key, &server.rx_hp),
-            Ok(result) if result.event == Event::IpPacket(&IP_PACKET[..])
+            server.decapsulate(pkt),
+            Ok(Event::IpPacket(ip)) if ip == &IP_PACKET[..]
         ),
         None => false,
     };
     let replay_rejected = match copy.get_mut(..len) {
-        Some(pkt) => decapsulate(&mut server.rx, pkt, &server.rx_key, &server.rx_hp).is_err(),
+        Some(pkt) => server.decapsulate(pkt).is_err(),
         None => false,
     };
 
