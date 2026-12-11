@@ -46,10 +46,11 @@ Instead, two C files wrap the few C functions we need: `kernel/qg_glue.c` for th
 `kernel/qg_crypto.c` for the crypto side. The Rust code calls them through `unsafe extern "C"` blocks.
 The C layer stays as thin as possible: it only wraps kernel calls, and all logic stays in Rust.
 
-Current state (A3 done): the module creates `qg0`, opens a kernel UDP socket on port 443, and carries
+Current state (A3 and A4.1 done): the module creates `qg0`, opens a kernel UDP socket on port 443, and carries
 IPv4 packets between two peers in plain UDP. A real `ping` goes through the tunnel in CI.
 The kernel implementations of `HeaderKey` and `PacketKey` are ready and checked at load time against
-reference vectors, but the tunnel does not encrypt yet: plugging the engine into the data path is step A4.
+reference vectors, and the whole engine runs once in a self-test, but the tunnel does not encrypt yet:
+plugging the engine into the data path is A4.2 to A4.4.
 See [section 8](#8-side-a-status-and-implementation-notes) for the details.
 
 ## 3. The contract (engine API)
@@ -154,7 +155,16 @@ pub fn decapsulate<'a>(
     udp_payload: &'a mut [u8],
     key: &impl PacketKey,
     hp: &impl HeaderKey,
-) -> Result<Event<'a>, Error>;
+) -> Result<DecapsulateResult<'a>, Error>;
+
+/// What `decapsulate` found in one authenticated packet.
+pub struct DecapsulateResult<'a> {
+    /// What to do with the payload.
+    pub event: Event<'a>,
+    /// Largest packet number acknowledged by the ACK frames of this packet, if any.
+    /// The caller passes it to `TxState::set_largest_acked`, under the TX lock.
+    pub largest_acked: Option<u64>,
+}
 
 pub enum Event<'a> {
     /// An IP packet to inject into qg0.
@@ -180,9 +190,15 @@ Order of operations, which matters for security:
 - **Receive:** remove header protection, parse the header, decode the packet number, `check` the replay
   window, `open`, and **only then** `accept` the packet number. A forged packet never changes the window.
 
-Known gap (B5, tracked in a GitHub issue): received ACK frames are not parsed yet.
-Nothing calls `TxState::set_largest_acked`, so after 2³¹ packets `encapsulate` fails. An `ACK` frame
-placed before a `DATAGRAM` also sends the whole packet to `ToDaemon`.
+**ACK frames (B5).** `decapsulate` reads ACK frames (`0x02`, and `0x03` with ECN counts), keeps the
+largest acknowledged packet number, and keeps parsing: a packet `ACK | DATAGRAM` still delivers the IP
+packet. The receive path then hands `largest_acked` to the send path (`set_largest_acked`, under the TX
+lock): without it the encoded packet number keeps growing and `encapsulate` fails after 2³¹ packets.
+This value crosses from the RX state to the TX state, which is why it is returned instead of stored.
+
+Known gap: `set_largest_acked` accepts a value at or above `next_pn` (an ACK for a packet never sent).
+After that, `encode_pn` refuses every packet (`full_pn <= acked`). Only the authenticated peer can send
+such an ACK, but RFC 9000 §13.1 treats it as a protocol violation; the engine should ignore it.
 
 ### 3.4 What one packet looks like
 
@@ -278,7 +294,7 @@ cargo build -p qg-engine --target x86_64-unknown-none
 | B2 | Packet number encode/decode; nonce; header protection apply/remove | RFC 9000 §17.1 + Appendix A; RFC 9001 §5.3, §5.4 | ✅ Merged (`pn.rs`, `protect.rs`) |
 | B3 | `encapsulate`/`decapsulate` with the DATAGRAM frame and the HTTP/3 datagram prefix | RFC 9221, RFC 9297 §2.1, RFC 9484 §6 | ✅ Merged (`engine.rs`) |
 | B4 | Replay window (sliding bitmap) and ACK frame generation | RFC 9000 §13.2, §19.3; RFC 6479 | ✅ Merged (`replay.rs`) |
-| B5 | Parse received ACK frames: feed `set_largest_acked`, keep parsing after an ACK | RFC 9000 §19.3 | To do, changes the contract (see [3.3](#33-per-packet-functions)) |
+| B5 | Parse received ACK frames: return `largest_acked` for `set_largest_acked`, keep parsing after an ACK | RFC 9000 §19.3 | ✅ Merged (`engine.rs`: `DecapsulateResult`) |
 
 Out of scope for now: loss detection and congestion control (RFC 9002), key update,
 connection migration. They come after the first end-to-end ping.
@@ -317,15 +333,16 @@ every `pub` item.
 
 **Status: validated in step A1.** `crypto.rs` compiles inside the module, and the only errors were missing
 doc comments in the engine (now rule 9 of [section 4](#4-side-b-rules-qg-engine)).
-Since then, every engine file (B1 to B4) is built into the module by the `kmod` CI job, so a side B
+Since then, every engine file (B1 to B5) is built into the module by the `kmod` CI job, so a side B
 change that breaks the kernel build is caught on every push to `kernel/`. The engine module inside the
 kernel module is reached as `engine::engine` (the module `engine` from the file `engine.rs`).
 
 **Generic functions are only checked when they are used.** `encapsulate` and `decapsulate` take
 `&impl PacketKey`/`&impl HeaderKey`, so `rustc` only generates their machine code when the module calls
-them with a real type. Until step A4, the panic check with `objdump` (section 4, "Testing") covers the
-non-generic engine code only (it found the overflow paths of `replay.rs` this way). Run it again once A4
-calls them.
+them with a real type. Before A4, the panic check with `objdump` (section 4, "Testing") covered the
+non-generic engine code only (it found the overflow paths of `replay.rs` this way). Since A4.1, the
+engine self-test calls both with `KernelPacketKey`/`KernelHeaderKey`, so the check now covers the whole
+send and receive paths of the engine too.
 
 ## 6. Side A rules (`kernel/`)
 
@@ -358,7 +375,10 @@ calls them.
 | A1 | Build a skeleton `qg-engine` inside the module (validates [section 5](#5-how-the-engine-gets-into-the-module)) | ✅ Done |
 | A2 | Kernel UDP socket on port 443 (`udp_sock_create` + `setup_udp_tunnel_sock` with an `encap_rcv` callback, as WireGuard does), plumbed to `qg0` with plain UDP, no encryption | ✅ Done, ping through the tunnel in CI |
 | A3 | `PacketKey` and `HeaderKey` implemented with the kernel crypto API, tested in the VM against reference vectors | ✅ Done, self-tests at load time in CI, driver `generic-gcm-aesni-avx` |
-| A4 | **Integration** with B3: `qg0 → encapsulate → UDP` and back, with keys and connection IDs as module parameters and one lock per direction | Next |
+| A4.1 | Test connection (`conn.rs`: RFC 9001 A.1 keys per direction, fixed connection IDs) and engine self-test in the kernel: client `encapsulate` → server `decapsulate`, then replay rejected | ✅ Done, 49 bytes on the wire as expected |
+| A4.2 | Keep one connection in the module (`server` parameter selects the role), one lock per direction, Rust functions callable from C to seal and open a packet | To do |
+| A4.3 | Send path: `qg_xmit` encrypts through the engine before `udp_tunnel_xmit_skb`; `largest_acked` from the receive path goes to `set_largest_acked` | To do |
+| A4.4 | Receive path: `qg_udp_rcv` decrypts through the engine before `netif_rx`; CI checks the ping and that no plaintext crosses the network | To do |
 
 ## 7. Milestone and collaboration
 
@@ -369,7 +389,7 @@ Collaboration rules:
 
 1. **Directory ownership**: side A changes `kernel/`, side B changes `crates/qg-engine` and `crates/qg-wire`.
    Changing the other side's files goes through its owner.
-2. **The contract** (public items of `qg-engine`: traits, state structs, `encapsulate`, `decapsulate`, `Event`, `Error`)
+2. **The contract** (public items of `qg-engine`: traits, state structs, `encapsulate`, `decapsulate`, `DecapsulateResult`, `Event`, `Error`)
    changes only in a dedicated pull request, approved by both sides.
 3. **One branch per feature and short pull requests**: `feat/kmod-udp-socket`, `feat/engine-short-header`…
 4. **The engine never waits for the kernel:** side B can finish B1–B4 with `cargo test` only.
@@ -379,16 +399,18 @@ Collaboration rules:
 
 Status after A3: an **unencrypted IP-over-UDP tunnel** plus **verified kernel crypto**. Two lab VMs ping
 each other through `qg0`, across the router VM, and the whole test runs in CI. At load time the module
-checks its AES header protection and AES-128-GCM packet protection against reference vectors. The QUIC
-engine (B1 to B4) is compiled into the module but not called yet: that is step A4.
+checks its AES header protection and AES-128-GCM packet protection against reference vectors, then runs
+the whole QUIC engine (B1 to B5) once between a test client and a test server (A4.1). The data path itself
+does not use the engine yet: that is A4.2 to A4.4.
 
 ### 8.1 Files
 
 | File | Content |
 |---|---|
 | `kernel/Kbuild` | `obj-m := quicguard.o`, `quicguard-y := qg_main.o qg_glue.o qg_crypto.o`: one module built from one Rust crate and two C objects |
-| `kernel/qg_main.rs` | Crate root: parameters, RAII types `NetDev` and `UdpSocket`, `init`/`drop`, the engine pulled in with `#[path]`, and `mod kcrypto` |
+| `kernel/qg_main.rs` | Crate root: parameters, RAII types `NetDev` and `UdpSocket`, `init`/`drop` (runs the three self-tests first), the engine pulled in with `#[path]`, `mod kcrypto` and `mod conn` |
 | `kernel/kcrypto.rs` | Rust side of the crypto: `KernelHeaderKey` and `KernelPacketKey` (the engine traits), and the two self-tests |
+| `kernel/conn.rs` | One tunnel connection: engine state (`TxState`, `RxState`) and kernel keys per direction. TEST ONLY: RFC 9001 A.1 keys and fixed connection IDs until netlink. Engine self-test |
 | `kernel/qg_glue.h` | The contract between Rust and C: the only C functions Rust may call (both C files) |
 | `kernel/qg_glue.c` | Network C layer: `qg0` (setup, `ndo_start_xmit`), the kernel UDP socket and its receive callback |
 | `kernel/qg_crypto.c` | Crypto C layer: AES library for header protection, synchronous AEAD for packet protection |
@@ -480,7 +502,8 @@ freed socket.
 Each QUIC packet has two layers of protection, each with its own key from the TLS key schedule
 (RFC 9001 §5): the **packet key** (`key` + `iv`) encrypts and authenticates the payload, and the
 **header key** (`hp`) hides the packet number. The daemon will hand these raw keys to the module over
-netlink; until then they come from the self-tests (and, at A4, from module parameters).
+netlink; until then they are public test values hard-coded in `conn.rs` (RFC 9001 Appendix A.1: the
+client Initial keys for client → server, the server Initial keys for server → client).
 
 | | `KernelHeaderKey` (`HeaderKey`) | `KernelPacketKey` (`PacketKey`) |
 |---|---|---|
@@ -523,6 +546,13 @@ fails, so wrong crypto can never run:
 RFC 9001 has no short AES-GCM example (its A.2 packet is 1162 bytes), which is why the packet test uses
 the RFC key and IV with a short message checked against an independent implementation.
 
+A third self-test, `selftest_engine` (`conn.rs`), runs after these two. It builds a test client and a test
+server with the keys of both directions, encapsulates a 20-byte IPv4 header on the client, checks that
+the server's `decapsulate` returns exactly that packet (`Event::IpPacket`), then sends a saved copy of the
+same wire bytes again and checks that it is refused (replay window). The copy is needed because
+`decapsulate` decrypts in place. On the wire, that packet is 49 bytes: short header 10 (first byte, 8-byte
+connection ID, 1-byte packet number) + DATAGRAM frame 3 (type, quarter stream ID, context ID) + 20 + tag 16.
+
 ### 8.6 CI test (`kmod.yml`)
 
 ```
@@ -531,7 +561,7 @@ client  qg0 10.99.0.1, peer 10.0.2.10 ── qg-net-a ── router ── qg-ne
 
 1. Build the module against the cached CI kernel, boot the 3 VMs on it, check `uname -r`.
 2. `insmod` with `peer_ip` on the client and the server (the router loads it without a peer).
-   The crypto self-tests run here: a failure stops the job at this step.
+   The crypto and engine self-tests run here: a failure stops the job at this step.
 3. Check the socket (`ss -uln`), configure `qg0` on both ends, then `ping -c 3` in both directions.
 4. `ip -s link show qg0` on both ends (always shown, even after a failure).
 5. `rmmod` everywhere, show the module's `dmesg` lines and any kernel warning block.
@@ -543,6 +573,7 @@ Expected module log on each VM:
 quicguard: crypto self-test: header protection OK
 quicguard: crypto self-test: packet protection OK
 quicguard: packet protection driver: generic-gcm-aesni-avx
+quicguard: engine self-test: client to server OK (49 bytes on the wire)
 quicguard: loaded QuicGuard, listening on UDP 443, peer 10.0.2.10:443
 quicguard: unloaded QuicGuard
 ```
@@ -557,6 +588,7 @@ quicguard: unloaded QuicGuard
 | `extern block uses type lockdep_map, which is not FFI-safe` | `bindings::socket` in an `extern "C"` signature | Opaque `*mut c_void` |
 | `objtool: ... falls through to next function` | A panic path kept by the compiler (`copy_from_slice` length check) | See "Testing" in [section 4](#4-side-b-rules-qg-engine), issue #31 |
 | `panic_const_add_overflow` / `_sub_overflow` in `objdump` | Plain `+`/`-` the compiler cannot prove safe (`replay.rs`, B4) | `wrapping_*` for bounded values, `checked_*` for network input |
+| `expected DecapsulateResult<'_>, found Event<'_>` after a rebase | B5 changed the return type of `decapsulate` (a contract change) | Compare `result.event`; contract changes go through a PR reviewed by both sides ([section 7](#7-milestone-and-collaboration)) |
 | `vng` loads an old `.ko` after a rebuild | The guest caches the shared file (virtiofs) | `echo 3 > /proc/sys/vm/drop_caches` before `insmod` |
 | `incompatible pointer types ... (aka 'unsigned long *')` on `kzalloc_obj` | `kzalloc_obj(sizeof(*p), ...)`: the 7.3 macro takes the object, not a size | `kzalloc_obj(*p, GFP_KERNEL)` (checkpatch prefers it to `kzalloc(sizeof(*p), ...)`) |
 | `expected *const u8, found *const i8` | `core::ffi::c_char` is `i8`, the kernel's `c_char` is `u8` | Use the C types from the kernel prelude (`c_int`, `c_uint`, `c_char`), only `c_void` from `core::ffi` |
