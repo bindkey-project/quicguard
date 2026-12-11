@@ -11,10 +11,17 @@ QuicGuard v1 kernel module (Rust for Linux).
 
 | File | Role |
 |---|---|
-| `quicguard.rs` | Module source |
-| `Kbuild` | Tells the kernel build system what to compile (`obj-m := quicguard.o`) |
+| `qg_main.rs` | Crate root: module parameters, `qg0` and UDP socket lifetimes, `init`/`drop`, the engine pulled in with `#[path]` |
+| `kcrypto.rs` | Kernel implementations of the engine's crypto traits (`KernelHeaderKey`, `KernelPacketKey`) and their self-tests |
+| `qg_glue.h` | Every C function Rust may call (both C files) |
+| `qg_glue.c` | C layer, network: `qg0`, kernel UDP socket, send and receive paths |
+| `qg_crypto.c` | C layer, crypto: AES library (header protection) and synchronous AEAD `gcm(aes)` (packet protection) |
+| `Kbuild` | Tells the kernel build system what to compile (`quicguard-y := qg_main.o qg_glue.o qg_crypto.o`) |
 | `Makefile` | Shortcut so that `make` and `make clean` work from this directory |
+| `qg-vm.config` | Kernel config fragment for the CI test VMs |
 | `.gitignore` | Ignores build outputs (`.o`, `.ko`, `.cmd`…) |
+
+Design, rules and status: [`docs/kernel.md`](../docs/kernel.md).
 
 ## One-time setup
 
@@ -60,12 +67,19 @@ vng --kconfig                  # minimal config for virtme-ng (many "override" w
 scripts/config --enable RUST
 scripts/config --enable SAMPLES --enable SAMPLES_RUST --module SAMPLE_RUST_MINIMAL
 scripts/config --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT --enable DEBUG_INFO_NONE
+scripts/config --enable WIREGUARD --enable CRYPTO_AES_NI_INTEL
 make LLVM=1 olddefconfig
-grep -E 'CONFIG_RUST=|SAMPLE_RUST_MINIMAL|DEBUG_INFO_NONE' .config
+grep -E 'CONFIG_RUST=|SAMPLE_RUST_MINIMAL|DEBUG_INFO_NONE|NET_UDP_TUNNEL=|AES_NI_INTEL=' .config
 ```
 
-Expected: `CONFIG_RUST=y`, `CONFIG_SAMPLE_RUST_MINIMAL=m`, `CONFIG_DEBUG_INFO_NONE=y`.
-Debug info is turned off to save several GB of disk space.
+Expected: `CONFIG_RUST=y`, `CONFIG_SAMPLE_RUST_MINIMAL=m`, `CONFIG_DEBUG_INFO_NONE=y`,
+`CONFIG_NET_UDP_TUNNEL=y` and `CONFIG_CRYPTO_AES_NI_INTEL=y`.
+
+- Debug info is turned off to save several GB of disk space.
+- `WIREGUARD` is there for `NET_UDP_TUNNEL`, which the module needs for its kernel UDP socket: it is a
+  hidden option that can only be enabled through another option that selects it.
+- `CRYPTO_AES_NI_INTEL` gives the AES-NI implementation of `gcm(aes)` used for packet protection.
+- The CI kernel uses the same options, from `qg-vm.config`.
 
 ### 5. Build the kernel
 
@@ -108,11 +122,15 @@ cd ~/kernel/linux-7.3.4 && vng --user root
 so the freshly built `.ko` is there, but use the **full path**: as root, `~` is `/root`.
 
 ```bash
+echo 3 > /proc/sys/vm/drop_caches    # see "Things to know"
 insmod /home/<you>/<path-to-repo>/kernel/quicguard.ko
-dmesg | tail          # "quicguard: loaded QuicGuard"
+dmesg | tail          # crypto self-tests OK, then "quicguard: loaded QuicGuard, ..."
 rmmod quicguard
 dmesg | tail          # "quicguard: unloaded QuicGuard"
 ```
+
+Without `peer_ip`, the module loads without a tunnel peer: enough to check the self-tests and `qg0`.
+The full two-machine test (ping through the tunnel) runs in the lab CI (`.github/workflows/kmod.yml`).
 
 No need to restart the VM to test a new build: `rmmod`, rebuild on the host, then `insmod` again.
 If the module crashes the VM, just start it again.
@@ -124,3 +142,7 @@ If the module crashes the VM, just start it again.
 - **`module!` needs a comma after every field**, including the last one.
 - **Allocation can fail in the kernel**: collections are `KVec`/`KBox`, and every allocation takes flags such as `GFP_KERNEL` and returns a `Result`. See `samples/rust/rust_minimal.rs`.
 - **API reference**: the samples in `samples/rust/` of your kernel sources match your exact kernel version, unlike online examples.
+- **`vng` loads an old `.ko` after a rebuild**: the VM caches files from your home directory (virtiofs). Run `echo 3 > /proc/sys/vm/drop_caches` in the VM before `insmod`.
+- **Check for panic paths** after a change: `make clean && make`, then `objdump -dr quicguard.o | grep -E 'panic|fail'` must only show `__stack_chk_fail`.
+- **`rustfmt`**: run it on `kcrypto.rs`, never on `qg_main.rs`. On `qg_main.rs` it follows `#[path]` and reformats the engine files with the wrong edition.
+- **C style**: `~/kernel/linux-7.3.4/scripts/checkpatch.pl --no-tree -f qg_glue.c qg_crypto.c qg_glue.h` must be clean. C is indented with tabs.
