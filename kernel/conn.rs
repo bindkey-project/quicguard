@@ -123,10 +123,10 @@ pub(crate) fn selftest_engine() -> Result {
     copy.copy_from_slice(&packet[..]);
 
     let delivered = match packet.get_mut(..len) {
-        Some(pkt) => {
-            decapsulate(&mut server.rx, pkt, &server.rx_key, &server.rx_hp)
-                == Ok(Event::IpPacket(&IP_PACKET[..]))
-        }
+        Some(pkt) => matches!(
+            decapsulate(&mut server.rx, pkt, &server.rx_key, &server.rx_hp),
+            Ok(result) if result.event == Event::IpPacket(&IP_PACKET[..])
+        ),
         None => false,
     };
     let replay_rejected = match copy.get_mut(..len) {
