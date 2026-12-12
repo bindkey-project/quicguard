@@ -12,18 +12,26 @@
 
 #include "qg_glue.h"
 
+/*
+ * Upper bound of what QUIC adds around one IP packet: short header
+ * (1 + connection ID + packet number), DATAGRAM frame prefix, AEAD tag
+ * (about 32 bytes with our 8-byte connection IDs).
+ */
+#define QG_QUIC_OVERHEAD 64
+
 /* Per-interface state, stored right after struct net_device (netdev_priv()). */
 struct qg_priv {
 	struct socket __rcu *sock;	/* tunnel socket, NULL when there is none */
 	__be32 peer_ip;			/* tunnel peer, 0 = none */
 	__be16 peer_port;
-	void *conn;                     /* Rust Conn, outlives qg0 */
+	void *conn;			/* Rust Conn, outlives qg0 */
 };
 
 /*
  * Called for every packet the IP stack sends on qg0, with bottom halves
  * disabled and under rcu_read_lock_bh(): no sleeping.
- * Wrap the IPv4 packet in UDP and send it to the tunnel peer.
+ * Encrypt the IPv4 packet into a QUIC packet and send it in UDP to the
+ * tunnel peer.
  */
 static netdev_tx_t qg_xmit(struct sk_buff *skb, struct net_device *dev)
 {
@@ -32,8 +40,11 @@ static netdev_tx_t qg_xmit(struct sk_buff *skb, struct net_device *dev)
 		.daddr = priv->peer_ip,
 		.flowi4_proto = IPPROTO_UDP,
 	};
+	struct sk_buff *nskb;
 	struct socket *sock;
 	struct rtable *rt;
+	unsigned int hlen;
+	int len;
 
 	if (skb->protocol != htons(ETH_P_IP) || !priv->peer_ip)
 		goto drop;
@@ -47,25 +58,45 @@ static netdev_tx_t qg_xmit(struct sk_buff *skb, struct net_device *dev)
 		goto drop;
 
 	/* A route to the peer through qg0 itself would loop forever. */
-	if (rt->dst.dev == dev) {
-		ip_rt_put(rt);
-		goto drop;
-	}
+	if (rt->dst.dev == dev)
+		goto drop_rt;
 
-	/* Make room for the outer IPv4 and UDP headers. */
-	if (skb_cow_head(skb, sizeof(struct iphdr) + sizeof(struct udphdr))) {
-		ip_rt_put(rt);
-		goto drop;
-	}
+	/* The engine reads the inner packet as one contiguous buffer. */
+	if (skb_linearize(skb))
+		goto drop_rt;
 
-	skb->ignore_df = 1;
-	udp_tunnel_xmit_skb(rt, sock->sk, skb, fl4.saddr, fl4.daddr, 0,
+	/*
+	 * The encrypted packet goes into a new skb, with room in front for the
+	 * outer link, IPv4 and UDP headers. It is heap memory, as the AEAD
+	 * needs (never the stack).
+	 */
+	hlen = LL_RESERVED_SPACE(rt->dst.dev) + sizeof(struct iphdr) +
+	       sizeof(struct udphdr);
+	nskb = alloc_skb(hlen + skb->len + QG_QUIC_OVERHEAD, GFP_ATOMIC);
+	if (!nskb)
+		goto drop_rt;
+	skb_reserve(nskb, hlen);
+
+	len = qg_conn_encap(priv->conn, skb->data, skb->len,
+			    skb_tail_pointer(nskb), skb_tailroom(nskb));
+	if (len < 0) {
+		kfree_skb(nskb);
+		goto drop_rt;
+	}
+	skb_put(nskb, len);
+	nskb->dev = dev;	/* udp_tunnel_xmit_skb() counts TX stats on it */
+	nskb->ignore_df = 1;
+	consume_skb(skb);	/* the plaintext packet is no longer needed */
+
+	udp_tunnel_xmit_skb(rt, sock->sk, nskb, fl4.saddr, fl4.daddr, 0,
 			    ip4_dst_hoplimit(&rt->dst), 0,
 			    inet_sk(sock->sk)->inet_sport, priv->peer_port,
 			    false, false, 0);
 
 	return NETDEV_TX_OK;
 
+drop_rt:
+	ip_rt_put(rt);
 drop:
 	DEV_STATS_INC(dev, tx_dropped);
 	kfree_skb(skb);
@@ -86,7 +117,8 @@ static void qg_setup(struct net_device *dev)
 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 }
 
-int qg_netdev_create(u32 peer_ip, u16 peer_port, void *conn, struct net_device **out)
+int qg_netdev_create(u32 peer_ip, u16 peer_port, void *conn,
+		     struct net_device **out)
 {
 	struct net_device *dev;
 	struct qg_priv *priv;
@@ -121,19 +153,43 @@ void qg_netdev_destroy(struct net_device *dev)
  * Called by the kernel for every UDP datagram received on our port,
  * in softirq context: no sleeping. skb->data points at the UDP header,
  * and the UDP checksum has already been verified.
- * The payload is an IPv4 packet: hand it to the stack as received on qg0.
+ * The payload is a QUIC packet: decrypt it and hand the inner IPv4 packet
+ * to the stack as received on qg0.
  * Returning 0 means we consumed the skb.
  */
 static int qg_udp_rcv(struct sock *sk, struct sk_buff *skb)
 {
 	struct net_device *dev = rcu_dereference_sk_user_data(sk);
+	struct qg_priv *priv;
+	unsigned int ip_off;
+	int ip_len;
 
 	if (!dev)
 		goto drop;
+	priv = netdev_priv(dev);
 
 	/* Strip the outer UDP header. */
 	if (!pskb_pull(skb, sizeof(struct udphdr)))
 		goto drop;
+
+	/*
+	 * The engine decrypts in place, as one contiguous buffer: make the
+	 * whole packet linear and private to us (not shared with a clone).
+	 */
+	if (skb_ensure_writable(skb, skb->len))
+		goto drop;
+
+	ip_len = qg_conn_decap(priv->conn, skb->data, skb->len, &ip_off);
+	if (ip_len < 0)
+		goto drop;		/* forged, corrupted or replayed */
+	if (ip_len == 0) {
+		consume_skb(skb);	/* nothing for qg0 (no daemon yet) */
+		return 0;
+	}
+
+	/* Keep only the inner IP packet. */
+	__skb_pull(skb, ip_off);
+	skb_trim(skb, ip_len);
 
 	/* The payload must start with an IPv4 header. */
 	skb_reset_network_header(skb);
@@ -154,6 +210,8 @@ static int qg_udp_rcv(struct sock *sk, struct sk_buff *skb)
 	return 0;
 
 drop:
+	if (dev)
+		DEV_STATS_INC(dev, rx_dropped);
 	kfree_skb(skb);
 	return 0;
 }
