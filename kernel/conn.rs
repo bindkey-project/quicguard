@@ -8,6 +8,7 @@
 use crate::engine::crypto::NONCE_LEN;
 use crate::engine::engine::{decapsulate, encapsulate, ConnectionId, Event, RxState, TxState};
 use crate::kcrypto::{KernelHeaderKey, KernelPacketKey};
+use core::ffi::c_void;
 use kernel::{new_spinlock, prelude::*, sync::SpinLock};
 
 /// Keys of one direction (RFC 9001 §5.1): AEAD key, IV and header protection key.
@@ -141,6 +142,84 @@ impl Conn {
             self.tx.lock().state.set_largest_acked(acked);
         }
         Ok(result.event)
+    }
+}
+
+/// Send path entry point for the C side (`qg_xmit`): encrypts one IP packet.
+///
+/// Returns the length of the QUIC packet written to `out`, or a negative errno.
+///
+/// # Safety
+///
+/// `conn` is the pointer given to `qg_netdev_create` (a live, pinned `Conn`), `ip` is
+/// readable for `ip_len` bytes, `out` is writable for `out_len` bytes, and the two
+/// buffers do not overlap.
+#[no_mangle]
+unsafe extern "C" fn qg_conn_encap(
+    conn: *mut c_void,
+    ip: *const u8,
+    ip_len: c_uint,
+    out: *mut u8,
+    out_len: c_uint,
+) -> c_int {
+    // SAFETY: guaranteed by the caller, see `# Safety` above.
+    let (conn, ip, out) = unsafe {
+        (
+            &*conn.cast::<Conn>(),
+            core::slice::from_raw_parts(ip, ip_len as usize),
+            core::slice::from_raw_parts_mut(out, out_len as usize),
+        )
+    };
+
+    match conn.encapsulate(ip, out) {
+        Ok(len) => c_int::try_from(len).unwrap_or_else(|_| EINVAL.to_errno()),
+        Err(e) => e.to_errno(),
+    }
+}
+
+/// Receive path entry point for the C side (`qg_udp_rcv`): decrypts one QUIC packet
+/// in place.
+///
+/// Returns the length of the inner IP packet and writes its offset in `packet` to
+/// `ip_off`, 0 when there is nothing to inject into qg0, or a negative errno when the
+/// packet must be dropped (forged, corrupted or replayed).
+///
+/// # Safety
+///
+/// `conn` is the pointer given to `qg_netdev_create` (a live, pinned `Conn`), `packet` is
+/// readable and writable for `len` bytes, and `ip_off` is writable.
+#[no_mangle]
+unsafe extern "C" fn qg_conn_decap(
+    conn: *mut c_void,
+    packet: *mut u8,
+    len: c_uint,
+    ip_off: *mut c_uint,
+) -> c_int {
+    // SAFETY: guaranteed by the caller, see `# Safety` above.
+    let (conn, packet) = unsafe {
+        (
+            &*conn.cast::<Conn>(),
+            core::slice::from_raw_parts_mut(packet, len as usize),
+        )
+    };
+    let start = packet.as_ptr().addr();
+
+    let ip = match conn.decapsulate(packet) {
+        Ok(Event::IpPacket(ip)) => ip,
+        // ToDaemon goes to the daemon over netlink later; Nothing is PADDING/PING only.
+        Ok(_) => return 0,
+        Err(e) => return e.to_errno(),
+    };
+
+    // `ip` is a sub-slice of `packet`: its offset and length both fit in `len`.
+    let off = ip.as_ptr().addr().wrapping_sub(start);
+    match (c_uint::try_from(off), c_int::try_from(ip.len())) {
+        (Ok(off), Ok(ip_len)) => {
+            // SAFETY: `ip_off` is writable, guaranteed by the caller.
+            unsafe { ip_off.write(off) };
+            ip_len
+        }
+        _ => EINVAL.to_errno(),
     }
 }
 
