@@ -13,7 +13,8 @@ QuicGuard v1 kernel module (Rust for Linux).
 |---|---|
 | `qg_main.rs` | Crate root: module parameters, `qg0` and UDP socket lifetimes, `init`/`drop`, the engine pulled in with `#[path]` |
 | `kcrypto.rs` | Kernel implementations of the engine's crypto traits (`KernelHeaderKey`, `KernelPacketKey`) and their self-tests |
-| `qg_glue.h` | Every C function Rust may call (both C files) |
+| `conn.rs` | The tunnel connection (`Conn`, one lock per direction), the two Rust functions the C data path calls (`qg_conn_encap`, `qg_conn_decap`), and the engine self-test. Test keys until netlink |
+| `qg_glue.h` | Every C function Rust may call (both C files), and the two Rust functions C calls |
 | `qg_glue.c` | C layer, network: `qg0`, kernel UDP socket, send and receive paths |
 | `qg_crypto.c` | C layer, crypto: AES library (header protection) and synchronous AEAD `gcm(aes)` (packet protection) |
 | `Kbuild` | Tells the kernel build system what to compile (`quicguard-y := qg_main.o qg_glue.o qg_crypto.o`) |
@@ -144,5 +145,5 @@ If the module crashes the VM, just start it again.
 - **API reference**: the samples in `samples/rust/` of your kernel sources match your exact kernel version, unlike online examples.
 - **`vng` loads an old `.ko` after a rebuild**: the VM caches files from your home directory (virtiofs). Run `echo 3 > /proc/sys/vm/drop_caches` in the VM before `insmod`.
 - **Check for panic paths** after a change: `make clean && make`, then `objdump -dr quicguard.o | grep -E 'panic|fail'` must only show `__stack_chk_fail`.
-- **`rustfmt`**: run it on `kcrypto.rs`, never on `qg_main.rs`. On `qg_main.rs` it follows `#[path]` and reformats the engine files with the wrong edition.
+- **`rustfmt`**: run it on `kcrypto.rs` and `conn.rs`, never on `qg_main.rs`. On `qg_main.rs` it follows `#[path]` and reformats the engine files with the wrong edition.
 - **C style**: `~/kernel/linux-7.3.4/scripts/checkpatch.pl --no-tree -f qg_glue.c qg_crypto.c qg_glue.h` must be clean. C is indented with tabs.
