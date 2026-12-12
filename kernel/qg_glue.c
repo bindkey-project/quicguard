@@ -84,6 +84,7 @@ static netdev_tx_t qg_xmit(struct sk_buff *skb, struct net_device *dev)
 		goto drop_rt;
 	}
 	skb_put(nskb, len);
+	skb_reset_inner_headers(nskb);	/* TX stats count the QUIC packet */
 	nskb->dev = dev;	/* udp_tunnel_xmit_skb() counts TX stats on it */
 	nskb->ignore_df = 1;
 	consume_skb(skb);	/* the plaintext packet is no longer needed */
