@@ -80,7 +80,7 @@ jobs:
           lab/vm/ssh.sh client \
             'sudo insmod /tmp/quicguard.ko peer_ip=0x0a00020a && ip -br link show qg0'
           lab/vm/ssh.sh server \
-            'sudo insmod /tmp/quicguard.ko peer_ip=0x0a00010a && ip -br link show qg0'
+            'sudo insmod /tmp/quicguard.ko peer_ip=0x0a00010a server=1 && ip -br link show qg0'
           lab/vm/ssh.sh router \
             'sudo insmod /tmp/quicguard.ko && ip -br link show qg0'
 

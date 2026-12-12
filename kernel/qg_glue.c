@@ -17,6 +17,7 @@ struct qg_priv {
 	struct socket __rcu *sock;	/* tunnel socket, NULL when there is none */
 	__be32 peer_ip;			/* tunnel peer, 0 = none */
 	__be16 peer_port;
+	void *conn;                     /* Rust Conn, outlives qg0 */
 };
 
 /*
@@ -85,7 +86,7 @@ static void qg_setup(struct net_device *dev)
 	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 }
 
-int qg_netdev_create(u32 peer_ip, u16 peer_port, struct net_device **out)
+int qg_netdev_create(u32 peer_ip, u16 peer_port, void *conn, struct net_device **out)
 {
 	struct net_device *dev;
 	struct qg_priv *priv;
@@ -98,6 +99,7 @@ int qg_netdev_create(u32 peer_ip, u16 peer_port, struct net_device **out)
 	priv = netdev_priv(dev);
 	priv->peer_ip = htonl(peer_ip);
 	priv->peer_port = htons(peer_port);
+	priv->conn = conn;
 
 	err = register_netdev(dev);
 	if (err) {
