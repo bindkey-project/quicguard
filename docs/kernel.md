@@ -196,9 +196,10 @@ packet. The receive path then hands `largest_acked` to the send path (`set_large
 lock): without it the encoded packet number keeps growing and `encapsulate` fails after 2³¹ packets.
 This value crosses from the RX state to the TX state, which is why it is returned instead of stored.
 
-Known gap: `set_largest_acked` accepts a value at or above `next_pn` (an ACK for a packet never sent).
-After that, `encode_pn` refuses every packet (`full_pn <= acked`). Only the authenticated peer can send
-such an ACK, but RFC 9000 §13.1 treats it as a protocol violation; the engine should ignore it.
+`set_largest_acked` ignores any value at or above `next_pn`, which would be an ACK for a packet never
+sent (PR #45). Accepting it would make `encode_pn` refuse every following packet (`full_pn <= acked`)
+and block the tunnel. RFC 9000 §13.1 treats such an ACK as a protocol violation: closing the connection
+with `PROTOCOL_VIOLATION` will be the daemon's job; for now the value is just ignored.
 
 ### 3.4 What one packet looks like
 
@@ -295,6 +296,7 @@ cargo build -p qg-engine --target x86_64-unknown-none
 | B3 | `encapsulate`/`decapsulate` with the DATAGRAM frame and the HTTP/3 datagram prefix | RFC 9221, RFC 9297 §2.1, RFC 9484 §6 | ✅ Merged (`engine.rs`) |
 | B4 | Replay window (sliding bitmap) and ACK frame generation | RFC 9000 §13.2, §19.3; RFC 6479 | ✅ Merged (`replay.rs`) |
 | B5 | Parse received ACK frames: return `largest_acked` for `set_largest_acked`, keep parsing after an ACK | RFC 9000 §19.3 | ✅ Merged (`engine.rs`: `DecapsulateResult`) |
+| B5.1 | `set_largest_acked` ignores ACKs for packet numbers never sent | RFC 9000 §13.1 | ✅ Merged (PR #45) |
 
 Out of scope for now: loss detection and congestion control (RFC 9002), key update,
 connection migration. They come after the first end-to-end ping.
