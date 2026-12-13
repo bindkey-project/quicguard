@@ -99,8 +99,14 @@ impl TxState {
         self.next_pn
     }
 
-    ///Updates the largest acknowledged packet number (used for PN truncation).
+    /// Updates the largest acknowledged packet number (used for PN truncation).
+    ///
+    /// Ignores packet numbers that have not been sent yet (`pn >= next_pn`), as
+    /// acknowledging an unsent packet is a protocol violation (RFC 9000 §13.1).
     pub fn set_largest_acked(&mut self, pn: u64) {
+        if pn >= self.next_pn {
+            return;
+        }
         self.largest_acked = Some(match self.largest_acked {
             Some(cur) if cur >= pn => cur,
             _ => pn,
@@ -650,6 +656,50 @@ mod tests {
 
         // Truncated ACK is rejected
         assert_eq!(parse_frames(&[0x02, 0x0a, 0x00], 0), Err(Error::Malformed));
+        Ok(())
+    }
+
+    #[test]
+    fn set_largest_acked_ignores_unsent_packet_numbers() -> Result<(), Error> {
+        let (key, hp, iv) = test_keys()?;
+        let cid = ConnectionId::new(&[0x01, 0x02, 0x03, 0x04])?;
+        let mut tx = TxState::new(cid, iv, 0, 10)?;
+
+        // Unsent packet numbers (pn >= next_pn) must be ignored.
+        tx.set_largest_acked(10);
+        assert_eq!(tx.largest_acked, None);
+        tx.set_largest_acked(1010);
+        assert_eq!(tx.largest_acked, None);
+        tx.set_largest_acked(MAX_PACKET_NUMBER);
+        assert_eq!(tx.largest_acked, None);
+
+        // Next encapsulate must still succeed.
+        let mut wire = [0u8; 128];
+        let _len = encapsulate(&mut tx, &[0x45u8; 28], &mut wire, &key, &hp)?;
+        assert_eq!(tx.next_pn(), 11);
+
+        // Valid ACK (pn < next_pn) updates largest_acked.
+        tx.set_largest_acked(10);
+        assert_eq!(tx.largest_acked, Some(10));
+
+        // Smaller ACK after a larger one keeps the larger value.
+        tx.set_largest_acked(5);
+        assert_eq!(tx.largest_acked, Some(10));
+
+        // Another unsent ACK after a valid one leaves largest_acked untouched,
+        // and sending continues to work.
+        tx.set_largest_acked(11);
+        tx.set_largest_acked(2000);
+        assert_eq!(tx.largest_acked, Some(10));
+        let _len = encapsulate(&mut tx, &[0x45u8; 28], &mut wire, &key, &hp)?;
+        assert_eq!(tx.next_pn(), 12);
+
+        // Also check initial_pn = 0 before any send.
+        let mut tx0 = TxState::new(cid, iv, 0, 0)?;
+        tx0.set_largest_acked(0);
+        assert_eq!(tx0.largest_acked, None);
+        let _len = encapsulate(&mut tx0, &[0x45u8; 28], &mut wire, &key, &hp)?;
+        assert_eq!(tx0.next_pn(), 1);
         Ok(())
     }
 }
