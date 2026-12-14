@@ -4,13 +4,14 @@ use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
 use ipnet::Ipv4Net;
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::CertificateDer;
 
 use crate::cli::ClientArgs;
-use crate::{quic, tun, tunnel};
+use crate::{masque, quic, tun, tunnel};
 
 /// Adresse TUN du client, fixe pour l'instant : au jalon 2, elle viendra d'ADDRESS_ASSIGN.
 const TUN_ADDR: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(10, 0, 0, 2), 24);
@@ -34,6 +35,38 @@ pub(crate) async fn run(args: ClientArgs) -> Result<()> {
     };
     tracing::info!(rtt = ?conn.rtt(), max_datagram_size, "connexion QUIC établie");
 
+    // Couche HTTP/3. `driver` gère la connexion en arrière-plan (stream de contrôle, SETTINGS…) :
+    // il doit tourner en permanence, d'où la tâche dédiée.
+    let (mut driver, mut send_request) = h3::client::builder()
+        .enable_datagram(true)
+        .build::<_, _, Bytes>(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .context("ouverture de la session HTTP/3")?;
+    tokio::spawn(async move {
+        let reason = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        tracing::debug!(%reason, "session HTTP/3 terminée");
+    });
+
+    // La requête CONNECT-IP. Le stream doit rester ouvert pendant tout le tunnel.
+    let mut stream = send_request
+        .send_request(masque::connect_ip_request(&args.name)?)
+        .await
+        .context("envoi de la requête CONNECT-IP")?;
+    let response = stream
+        .recv_response()
+        .await
+        .context("attente de la réponse CONNECT-IP")?;
+    ensure!(
+        response.status().is_success(),
+        "le serveur a refusé CONNECT-IP : {}",
+        response.status()
+    );
+    tracing::info!(
+        status = %response.status(),
+        stream_id = stream.id().into_inner(),
+        "CONNECT-IP accepté"
+    );
+
     let dev = tun::create(TUN_ADDR)?;
     tracing::info!("tunnel ouvert, Ctrl-C pour quitter");
     tokio::select! {
@@ -41,8 +74,8 @@ pub(crate) async fn run(args: ClientArgs) -> Result<()> {
         _ = tokio::signal::ctrl_c() => tracing::info!("arrêt demandé"),
     }
 
-    // Fermeture propre : code applicatif 0 = "pas d'erreur".
-    conn.close(quinn::VarInt::from_u32(0), b"bye");
+    // Fermeture propre avec le code HTTP/3 « pas d'erreur ».
+    conn.close(quinn::VarInt::from_u32(masque::H3_NO_ERROR), b"bye");
     endpoint.wait_idle().await;
     Ok(())
 }

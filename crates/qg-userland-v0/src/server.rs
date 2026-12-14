@@ -3,14 +3,16 @@
 use std::fs;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use http::StatusCode;
 use ipnet::Ipv4Net;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tun_rs::AsyncDevice;
 
 use crate::cli::ServerArgs;
-use crate::{quic, tun, tunnel};
+use crate::{masque, quic, tun, tunnel};
 
 pub(crate) async fn run(args: ServerArgs) -> Result<()> {
     let config = server_config(&args)?;
@@ -61,12 +63,52 @@ fn server_config(args: &ServerArgs) -> Result<quinn::ServerConfig> {
     Ok(config)
 }
 
-/// Termine le handshake d'un client puis fait passer ses paquets jusqu'à la déconnexion.
+/// Termine le handshake d'un client, attend sa requête CONNECT-IP,
+/// puis fait passer ses paquets jusqu'à la déconnexion.
 async fn handle_connection(incoming: quinn::Incoming, dev: &AsyncDevice) -> Result<()> {
     let remote = incoming.remote_address();
     let conn = incoming.await?;
-    tracing::info!(%remote, "client connecté, tunnel ouvert");
+    tracing::info!(%remote, "client connecté");
 
+    // Couche HTTP/3 au-dessus de QUIC. On garde un clone de `conn` pour les datagrammes.
+    // SETTINGS envoyés : ENABLE_CONNECT_PROTOCOL = 1 (RFC 9220) et H3_DATAGRAM = 1 (RFC 9297).
+    let mut h3_conn: h3::server::Connection<_, Bytes> = h3::server::builder()
+        .enable_extended_connect(true)
+        .enable_datagram(true)
+        .build(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .context("ouverture de la session HTTP/3")?;
+
+    // Première requête du client. `None` : il est parti sans rien demander.
+    let Some(resolver) = h3_conn.accept().await? else {
+        tracing::info!(%remote, "client parti sans requête");
+        return Ok(());
+    };
+    let (request, mut stream) = resolver.resolve_request().await?;
+
+    if !masque::is_connect_ip(&request) {
+        stream
+            .send_response(masque::response(StatusCode::BAD_REQUEST)?)
+            .await?;
+        stream.finish().await?;
+        bail!(
+            "requête refusée (pas un CONNECT-IP) : {} {}",
+            request.method(),
+            request.uri()
+        );
+    }
+
+    stream
+        .send_response(masque::response(StatusCode::OK)?)
+        .await?;
+    tracing::info!(
+        %remote,
+        stream_id = stream.id().into_inner(),
+        "CONNECT-IP accepté, tunnel ouvert"
+    );
+
+    // `h3_conn` et `stream` restent vivants pendant tout le tunnel :
+    // les détruire fermerait la session HTTP/3.
     if let Err(reason) = tunnel::forward(&conn, dev).await {
         tracing::info!(%remote, reason = %format!("{reason:#}"), "tunnel fermé");
     }
