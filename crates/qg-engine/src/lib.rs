@@ -3,6 +3,7 @@
 //! Core-only QUIC 1-RTT packet engine shared between userspace tests and the Linux kernel module.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 pub mod crypto;
 pub mod engine;
