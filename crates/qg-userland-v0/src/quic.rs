@@ -21,6 +21,7 @@ const KEEP_ALIVE: Duration = Duration::from_secs(10);
 pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
+
 /// Paramètres de transport QUIC partagés par le client et le serveur.
 ///
 /// `datagram_receive_buffer_size(Some(..))` annonce le paramètre de transport

@@ -2,6 +2,7 @@
 mod cert;
 mod cli;
 mod client;
+mod masque;
 mod quic;
 mod server;
 use anyhow::Result;

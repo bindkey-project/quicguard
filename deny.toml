@@ -1,12 +1,10 @@
-# Configuration for cargo-deny (https://embarkstudios.github.io/cargo-deny/)
-# Checks Cargo.lock for CVEs (RustSec), license compatibility with GPL-2.0-only,
-# wildcard dependencies, and untrusted crate sources.
+# Dependency policy, checked by cargo-deny (https://embarkstudios.github.io/cargo-deny/):
+# CVEs (RustSec), licenses, banned crates and untrusted sources in Cargo.lock.
 
 [graph]
-targets = [
-    "x86_64-unknown-linux-gnu",
-    "x86_64-unknown-none",
-]
+# Platforms we really build: Linux (userland) and the no_std kernel target.
+# Without this list, cargo-deny would also check Windows, wasm, UEFI, etc.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-none"]
 
 [advisories]
 version = 2
@@ -15,7 +13,9 @@ ignore = []
 
 [licenses]
 version = 2
-confidence-threshold = 0.8
+confidence-threshold = 0.9
+# All compatible with the GPL-2.0-or-later userland (Apache-2.0 is compatible with
+# GPLv3, hence "or later": tun-rs, aws-lc-sys) and with the GPL-2.0 kernel module.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -23,6 +23,7 @@ allow = [
     "BSD-3-Clause",
     "CC0-1.0",
     "GPL-2.0-only",
+    "GPL-2.0-or-later",
     "ISC",
     "MIT",
     "MIT-0",
@@ -35,9 +36,18 @@ allow = [
 multiple-versions = "warn"
 wildcards = "deny"
 highlight = "all"
+# A single crypto provider: aws-lc-rs. These are banned.
+deny = [
+    { crate = "ring", reason = "the project's crypto provider is aws-lc-rs" },
+    { crate = "openssl", reason = "the project's crypto provider is aws-lc-rs" },
+    { crate = "openssl-sys", reason = "the project's crypto provider is aws-lc-rs" },
+    { crate = "native-tls", reason = "TLS goes through rustls only" },
+]
 
 [sources]
+# crates.io only: no unknown registry or git repository.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# Exception: h3 and h3-quinn, pinned to a commit (see Cargo.toml) until h3 0.1.
+allow-git = ["https://github.com/hyperium/h3"]

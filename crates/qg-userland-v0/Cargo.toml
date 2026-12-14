@@ -2,12 +2,16 @@
 name = "qg-userland-v0"
 version = "0.1.0"
 edition.workspace = true
-license.workspace = true
+license = "GPL-2.0-or-later"
 description = "QuicGuard v0: userspace MASQUE CONNECT-IP VPN built on quinn"
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+http.workspace = true
 ipnet.workspace = true
 quinn.workspace = true
 rcgen.workspace = true
