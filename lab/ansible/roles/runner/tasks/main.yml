@@ -6,6 +6,7 @@
       - krb5-libs
       - openssl3-libs   # .NET runner code does not support OpenSSL 4 yet (which is by default installed in Fedora 45)
       - zlib
+      - python3-aioquic
     state: present
 
 - name: Create runner user
