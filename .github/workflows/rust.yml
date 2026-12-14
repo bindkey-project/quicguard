@@ -5,17 +5,23 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "deny.toml"
       - "rust-toolchain.toml"
       - "crates/**"
-      - ".github/workflows/rust.yml"
+      - "tests/check_engine_no_panic.sh"
+      - "lab/**/*.sh"
+      - ".github/workflows/**"
   push:
     branches: [main, dev]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "deny.toml"
       - "rust-toolchain.toml"
       - "crates/**"
-      - ".github/workflows/rust.yml"
+      - "tests/check_engine_no_panic.sh"
+      - "lab/**/*.sh"
+      - ".github/workflows/**"
 
 concurrency:
   group: rust-${{ github.ref }}
@@ -53,3 +59,47 @@ jobs:
 
       - name: Check no_std build (qg-engine & qg-wire)
         run: cargo build -p qg-engine -p qg-wire --target x86_64-unknown-none
+
+      - name: Check monomorphized zero-panic codegen in qg-engine (kernel policy)
+        run: ./tests/check_engine_no_panic.sh
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Audit dependencies & licenses (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+
+      - name: Scan for hardcoded secrets (gitleaks)
+        run: |
+          GITLEAKS_VERSION=8.24.2
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            | tar -xz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --redact --no-banner
+
+  lint-infra:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Lint shell scripts (shellcheck)
+        run: find tests lab -name '*.sh' -exec shellcheck --severity=warning {} +
+
+      - name: Lint GitHub Actions workflows (actionlint)
+        run: |
+          ACTIONLINT_VERSION=1.7.7
+          curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+            | tar -xz -C /tmp actionlint
+          /tmp/actionlint

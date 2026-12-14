@@ -1,0 +1,45 @@
+name: Fuzz qg-engine
+
+on:
+  schedule:
+    # Run every night at 03:00 UTC on GitHub-hosted runners (never touches qg-lab)
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Fuzzing duration per target in seconds"
+        required: false
+        default: "60"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [varint_decode, header_parse, decapsulate]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Rust nightly (required by cargo-fuzz)
+        run: rustup toolchain install nightly --profile minimal
+
+      - name: Install cargo-fuzz
+        run: cargo +nightly install --locked cargo-fuzz
+
+      - name: Run fuzzer (${{ matrix.target }})
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+          FUZZ_SECONDS: ${{ inputs.seconds || '60' }}
+        run: |
+          cargo +nightly fuzz run "${FUZZ_TARGET}" -- \
+            -max_total_time="${FUZZ_SECONDS}" \
+            -max_len=1500
