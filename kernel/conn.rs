@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-2.0
+
+//! One QUIC 1-RTT tunnel connection: engine state and kernel keys for both directions.
+//!
+//! TEST ONLY: the keys and connection IDs below are public test values, hard-coded
+//! until the daemon installs real ones over netlink.
+
+use crate::engine::crypto::NONCE_LEN;
+use crate::engine::engine::{decapsulate, encapsulate, ConnectionId, Event, RxState, TxState};
+use crate::kcrypto::{KernelHeaderKey, KernelPacketKey};
+use kernel::prelude::*;
+
+/// Keys of one direction (RFC 9001 §5.1): AEAD key, IV and header protection key.
+struct DirectionKeys {
+    key: [u8; 16],
+    iv: [u8; NONCE_LEN],
+    hp: [u8; 16],
+}
+
+/// Client to server: RFC 9001 Appendix A.1, client Initial keys.
+const CLIENT_TO_SERVER: DirectionKeys = DirectionKeys {
+    key: [
+        0x1f, 0x36, 0x96, 0x13, 0xdd, 0x76, 0xd5, 0x46, 0x77, 0x30, 0xef, 0xcb, 0xe3, 0xb1, 0xa2,
+        0x2d,
+    ],
+    iv: [
+        0xfa, 0x04, 0x4b, 0x2f, 0x42, 0xa3, 0xfd, 0x3b, 0x46, 0xfb, 0x25, 0x5c,
+    ],
+    hp: [
+        0x9f, 0x50, 0x44, 0x9e, 0x04, 0xa0, 0xe8, 0x10, 0x28, 0x3a, 0x1e, 0x99, 0x33, 0xad, 0xed,
+        0xd2,
+    ],
+};
+
+/// Server to client: RFC 9001 Appendix A.1, server Initial keys.
+const SERVER_TO_CLIENT: DirectionKeys = DirectionKeys {
+    key: [
+        0xcf, 0x3a, 0x53, 0x31, 0x65, 0x3c, 0x36, 0x4c, 0x88, 0xf0, 0xf3, 0x79, 0xb6, 0x06, 0x7e,
+        0x37,
+    ],
+    iv: [
+        0x0a, 0xc1, 0x49, 0x3c, 0xa1, 0x90, 0x58, 0x53, 0xb0, 0xbb, 0xa0, 0x3e,
+    ],
+    hp: [
+        0xc2, 0x06, 0xb8, 0xd9, 0xb9, 0xf0, 0xf3, 0x76, 0x44, 0x43, 0x0b, 0x49, 0x0e, 0xea, 0xa3,
+        0x14,
+    ],
+};
+
+/// Connection ID the client receives on.
+const CLIENT_CID: [u8; 8] = *b"qgclient";
+/// Connection ID the server receives on.
+const SERVER_CID: [u8; 8] = *b"qgserver";
+/// Quarter stream ID of the CONNECT-IP request (stream 0).
+const QUARTER_STREAM_ID: u64 = 0;
+
+/// Engine state and keys of one tunnel connection.
+pub(crate) struct Conn {
+    tx: TxState,
+    tx_key: KernelPacketKey,
+    tx_hp: KernelHeaderKey,
+    rx: RxState,
+    rx_key: KernelPacketKey,
+    rx_hp: KernelHeaderKey,
+}
+
+impl Conn {
+    /// Builds a connection from the hard-coded test keys, as the client or the server.
+    pub(crate) fn new_test(is_server: bool) -> Result<Self> {
+        let (tx_keys, rx_keys, local_cid, peer_cid) = if is_server {
+            (
+                &SERVER_TO_CLIENT,
+                &CLIENT_TO_SERVER,
+                &SERVER_CID,
+                &CLIENT_CID,
+            )
+        } else {
+            (
+                &CLIENT_TO_SERVER,
+                &SERVER_TO_CLIENT,
+                &CLIENT_CID,
+                &SERVER_CID,
+            )
+        };
+        let peer_cid = ConnectionId::new(peer_cid).map_err(|_| EINVAL)?;
+        let local_cid = ConnectionId::new(local_cid).map_err(|_| EINVAL)?;
+
+        Ok(Conn {
+            tx: TxState::new(peer_cid, tx_keys.iv, QUARTER_STREAM_ID, 0).map_err(|_| EINVAL)?,
+            tx_key: KernelPacketKey::new(&tx_keys.key)?,
+            tx_hp: KernelHeaderKey::new(&tx_keys.hp)?,
+            rx: RxState::new(local_cid, rx_keys.iv, QUARTER_STREAM_ID).map_err(|_| EINVAL)?,
+            rx_key: KernelPacketKey::new(&rx_keys.key)?,
+            rx_hp: KernelHeaderKey::new(&rx_keys.hp)?,
+        })
+    }
+}
+
+/// Runs the whole engine with the kernel keys: a client packet must reach the server
+/// unchanged, and the same packet number must then be rejected as a replay.
+pub(crate) fn selftest_engine() -> Result {
+    // A minimal IPv4 header (version 4, 20 bytes); the engine does not parse it.
+    const IP_PACKET: [u8; 20] = [
+        0x45, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0x00, 0x00, 0x0a, 0x63, 0x00,
+        0x01, 0x0a, 0x63, 0x00, 0x02,
+    ];
+
+    let mut client = Conn::new_test(false)?;
+    let mut server = Conn::new_test(true)?;
+
+    // Heap buffers: the AEAD scatterlist cannot point to the stack (CONFIG_VMAP_STACK).
+    let mut packet = KBox::new([0u8; 128], GFP_KERNEL)?;
+    let mut copy = KBox::new([0u8; 128], GFP_KERNEL)?;
+
+    let len = encapsulate(
+        &mut client.tx,
+        &IP_PACKET,
+        &mut packet[..],
+        &client.tx_key,
+        &client.tx_hp,
+    )
+    .map_err(|_| EINVAL)?;
+    copy.copy_from_slice(&packet[..]);
+
+    let delivered = match packet.get_mut(..len) {
+        Some(pkt) => {
+            decapsulate(&mut server.rx, pkt, &server.rx_key, &server.rx_hp)
+                == Ok(Event::IpPacket(&IP_PACKET[..]))
+        }
+        None => false,
+    };
+    let replay_rejected = match copy.get_mut(..len) {
+        Some(pkt) => decapsulate(&mut server.rx, pkt, &server.rx_key, &server.rx_hp).is_err(),
+        None => false,
+    };
+
+    if delivered && replay_rejected {
+        pr_info!(
+            "engine self-test: client to server OK ({} bytes on the wire)\n",
+            len
+        );
+        Ok(())
+    } else {
+        pr_err!(
+            "engine self-test FAILED (delivered {}, replay-rejected {})\n",
+            delivered,
+            replay_rejected
+        );
+        Err(EINVAL)
+    }
+}
