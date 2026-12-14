@@ -96,11 +96,34 @@ jobs:
           lab/vm/ssh.sh server \
             'sudo ip addr add 10.99.0.2/24 dev qg0 && sudo ip link set qg0 up'
 
-      # A real ping through the tunnel, both directions
+      # Watch the wire in the middle: every tunnel packet crossing the router
+      # must be a QUIC short-header packet, without the ping payload in clear
+      - name: Start capture on the router
+        run: |
+          lab/vm/ssh.sh router 'cat > /tmp/quic_sniff.py' < tests/kmod/quic_sniff.py
+          lab/vm/ssh.sh router \
+            'sudo nohup python3 /tmp/quic_sniff.py 12 30 > /tmp/sniff.log 2>&1 < /dev/null &'
+          sleep 1
+
+      # A real ping through the tunnel, both directions. The payload repeats
+      # "QuicGuard!" (hex 51756963477561726421) so it can be found on the wire
       - name: Ping through the tunnel
         run: |
-          lab/vm/ssh.sh client 'ping -c 3 -W 2 10.99.0.2'
-          lab/vm/ssh.sh server 'ping -c 3 -W 2 10.99.0.1'
+          lab/vm/ssh.sh client 'ping -c 3 -W 2 -p 51756963477561726421 10.99.0.2'
+          lab/vm/ssh.sh server 'ping -c 3 -W 2 -p 51756963477561726421 10.99.0.1'
+
+      # 12 packets (2 x 3 requests + replies) must have crossed the router as QUIC
+      - name: Check the tunnel traffic is encrypted QUIC
+        run: |
+          lab/vm/ssh.sh router 'cat /tmp/sniff.log'
+          lab/vm/ssh.sh router 'grep -q "^RESULT OK" /tmp/sniff.log'
+
+      # aioquic, a third-party QUIC implementation, must decrypt every captured
+      # packet and find our pings inside (runs on the runner, not in a VM)
+      - name: Decrypt the capture with aioquic
+        run: |
+          lab/vm/ssh.sh router 'cat /tmp/sniff.log' > "$QG_WORK_DIR/sniff.log"
+          python3 tests/kmod/quic_decrypt.py "$QG_WORK_DIR/sniff.log"
 
       # Show the qg0 counters on both ends
       - name: Show qg0 statistics
