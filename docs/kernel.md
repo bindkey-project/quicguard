@@ -422,6 +422,8 @@ from module parameters, there is one connection per module, and only IPv4 is car
 | `kernel/qg_crypto.c` | Crypto C layer: AES library for header protection, synchronous AEAD for packet protection |
 | `kernel/qg-vm.config` | Kernel config fragment for the CI VMs (adds `CONFIG_WIREGUARD=y` and `CONFIG_CRYPTO_AES_NI_INTEL=y`, see [8.7](#87-pitfalls-met-so-far)) |
 | `.github/workflows/kmod.yml` | CI: build the kernel (cached) and the module, boot 3 VMs, load, ping, unload, check the kernel log |
+| `tests/kmod/quic_sniff.py` | CI, on the router: captures the tunnel packets, checks they are QUIC short-header packets without plaintext, logs them in hex |
+| `tests/kmod/quic_decrypt.py` | CI, on the runner: decrypts the captured packets with aioquic and checks the pings inside |
 | `tests/kmod/inner_ping.py` | **Obsolete since A4.4**: sends one hand-made ICMP echo inside plain UDP, which the receive path now rejects (no valid AEAD tag). Not used by the CI; to remove or rewrite |
 
 The Rust file is `kcrypto.rs` and not `qg_crypto.rs` on purpose: Kbuild can build `qg_crypto.o` from a
@@ -631,9 +633,19 @@ client  qg0 10.99.0.1, peer 10.0.2.10 ── qg-net-a ── router ── qg-ne
 3. Check the socket (`ss -uln`), configure `qg0` on both ends, then `ping -c 3` in both directions.
    **A ping that passes proves the encryption:** AES-GCM authenticates every packet, so plaintext or a
    wrong key on either side would be rejected by the peer (`RX dropped`) and the ping would fail.
-4. `ip -s link show qg0` on both ends (always shown, even after a failure).
-5. `rmmod` everywhere, show the module's `dmesg` lines and any kernel warning block.
-6. **Fail the job if `dmesg` contains `cut here`, `BUG:` or `Oops`**, even if the ping passed.
+   The pings use `-p 51756963477561726421`, so their payload repeats `QuicGuard!`.
+4. **Wire check on the router** (`tests/kmod/quic_sniff.py`, started before the ping): an `AF_PACKET`
+   socket sees the 12 tunnel packets crossing the router. Each one must start with a QUIC short header,
+   carry `qgclient` or `qgserver` as DCID, and never contain `QuicGuard!`.
+5. **Independent decryption** (`tests/kmod/quic_decrypt.py`, on the runner): **aioquic**, a third-party QUIC
+   implementation (`python3-aioquic`, installed by the `runner` Ansible role), derives the RFC 9001 A.1 keys
+   itself, removes header protection, opens the AEAD and must find the 12 pings inside. No QuicGuard code
+   is involved, so a misreading of the RFC shared by our engine and our tests cannot pass this step.
+   tcpdump or Wireshark cannot do this check: without a captured handshake, a short-header packet cannot
+   even be recognised as QUIC. Wireshark becomes the right tool once the daemon does a real handshake.
+6. `ip -s link show qg0` on both ends (always shown, even after a failure).
+7. `rmmod` everywhere, show the module's `dmesg` lines and any kernel warning block.
+8. **Fail the job if `dmesg` contains `cut here`, `BUG:` or `Oops`**, even if the ping passed.
 
 Expected module log on each VM:
 
