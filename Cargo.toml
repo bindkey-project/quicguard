@@ -23,8 +23,16 @@ ipnet = "2"
 # Interface réseau virtuelle TUN (async avec tokio)
 tun-rs = { version = "2", features = ["async"] }
 
+# HTTP/3 et MASQUE. h3 vient de GitHub, épinglé sur un commit : la version 0.0.8 publiée
+# ne connaît pas `:protocol = connect-ip`. À remplacer par h3 0.1 dès sa publication.
+h3 = { git = "https://github.com/hyperium/h3", rev = "a79383e7681ab705b47aab6d655c2c3f049b438d" }
+h3-quinn = { git = "https://github.com/hyperium/h3", rev = "a79383e7681ab705b47aab6d655c2c3f049b438d" }
+http = "1"
+bytes = "1"
+
 # Certificats de test (outil de développement)
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+
 [workspace.lints.clippy]
 unwrap_used = "warn"
 

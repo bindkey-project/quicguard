@@ -37,3 +37,6 @@ deny = [
 # Uniquement crates.io : pas de dépôt git ni de registre inconnu.
 unknown-registry = "deny"
 unknown-git = "deny"
+
+# Exception : h3 et h3-quinn, épinglés sur un commit (voir Cargo.toml), en attendant h3 0.1.
+allow-git = ["https://github.com/hyperium/h3"]
