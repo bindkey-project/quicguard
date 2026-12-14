@@ -1,0 +1,36 @@
+[package]
+name = "qg-engine-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+qg-engine = { path = "../crates/qg-engine" }
+
+[[bin]]
+name = "varint_decode"
+path = "fuzz_targets/varint_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "header_parse"
+path = "fuzz_targets/header_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decapsulate"
+path = "fuzz_targets/decapsulate.rs"
+test = false
+doc = false
+bench = false
+
+# Keep fuzz/ isolated from the root Cargo workspace.
+[workspace]

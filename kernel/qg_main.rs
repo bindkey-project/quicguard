@@ -9,7 +9,7 @@ mod kcrypto;
 use kcrypto::{selftest_header_key, selftest_packet_key};
 
 mod conn;
-use conn::selftest_engine;
+use conn::{selftest_engine, Conn};
 
 /// QUIC packet engine, compiled from crates/qg-engine (see docs/kernel.md §5).
 #[path = "../crates/qg-engine/src"]
@@ -26,7 +26,7 @@ pub mod engine {
 
 // Functions provided by qg_glue.c; must match qg_glue.h exactly.
 unsafe extern "C" {
-    fn qg_netdev_create(peer_ip: u32, peer_port: u16, out: *mut *mut bindings::net_device) -> c_int;
+    fn qg_netdev_create(peer_ip: u32, peer_port: u16, conn: *mut c_void, out: *mut *mut bindings::net_device) -> c_int;
     fn qg_netdev_destroy(dev: *mut bindings::net_device);
     fn qg_udp_create(port: u16, dev: *mut bindings::net_device, out: *mut *mut c_void) -> c_int;
     fn qg_udp_destroy(sock: *mut c_void);
@@ -50,16 +50,21 @@ module! {
             default: 443,
             description: "Tunnel peer UDP port",
         },
+        server: bool {
+            default: false,
+            description: "Run as the tunnel server (selects the keys and connection IDs)",
+        },
     },
 }
 
 struct NetDev(*mut bindings::net_device);
 
 impl NetDev {
-    fn new(peer_ip: u32, peer_port: u16) -> Result<Self> {
+    fn new(peer_ip: u32, peer_port: u16, conn: &Conn) -> Result<Self> {
         let mut dev = ptr::null_mut();
+        let conn = ptr::from_ref(conn).cast_mut().cast::<c_void>();
         // SAFETY: `dev` is a valid place where the C side writes the new pointer.
-        to_result(unsafe { qg_netdev_create(peer_ip, peer_port, &mut dev) })?;
+        to_result(unsafe { qg_netdev_create(peer_ip, peer_port, conn, &mut dev) })?;
         Ok(NetDev(dev))
     }
 }
@@ -104,9 +109,11 @@ unsafe impl Send for UdpSocket {}
 unsafe impl Sync for UdpSocket {}
 
 struct QuicGuard {
-    // Fields are dropped in declaration order: stop receiving first, then remove qg0.
+    // Fields are dropped in declaration order: stop receiving first, then remove qg0,
+    // then free the connection that both path use.
     _udp: UdpSocket,
     _netdev: NetDev,
+    _conn: Pin<KBox<Conn>>,
 }
 
 impl kernel::Module for QuicGuard {
@@ -117,12 +124,15 @@ impl kernel::Module for QuicGuard {
 
         let peer_ip = module_parameters::peer_ip.value();
         let peer_port = module_parameters::peer_port.value();
+        let is_server = module_parameters::server.value();
 
-        let netdev = NetDev::new(peer_ip, peer_port)?;
+        let conn = Conn::new_test(is_server)?;
+        let netdev = NetDev::new(peer_ip, peer_port, &conn)?;
         let udp = UdpSocket::new(QG_PORT, &netdev)?; // on error, `netdev` is dropped automatically
 
         pr_info!(
-            "loaded QuicGuard, listening on UDP {}, peer {}.{}.{}.{}:{}\n",
+            "loaded QuicGuard as {}, listening on UDP {}, peer {}.{}.{}.{}:{}\n",
+            if is_server { "server" } else { "client" },
             QG_PORT,
             peer_ip >> 24,
             (peer_ip >> 16) & 0xff,
@@ -134,6 +144,7 @@ impl kernel::Module for QuicGuard {
         Ok(QuicGuard {
             _udp: udp,
             _netdev: netdev,
+            _conn: conn,
         })
     }
 }
