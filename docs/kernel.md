@@ -124,7 +124,7 @@ impl TxState {
 /// our connection ID, replay window (largest received PN + bitmap), IV, quarter stream ID.
 pub struct RxState { /* … */ }
 impl RxState {
-    pub fn new(local_cid: ConnectionId, iv: [u8; NONCE_LEN], quarter_stream_id: u64)
+    pub fn new(local_cid: ConnectionId, iv: [u8; NONCE_LEN], quarter_stream_id: u64, initial_largest_pn: Option<u64>,)
         -> Result<Self, Error>;
     pub fn largest_pn(&self) -> Option<u64>;
     /// Writes an ACK frame (type 0x02) covering the received packets.

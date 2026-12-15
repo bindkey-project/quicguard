@@ -56,7 +56,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(cid) = ConnectionId::new(&data[1..5]) else {
         return;
     };
-    let Ok(mut rx) = RxState::new(cid, [0u8; NONCE_LEN], 0) else {
+    let Ok(mut rx) = RxState::new(cid, [0u8; NONCE_LEN], 0, None) else {
         return;
     };
 

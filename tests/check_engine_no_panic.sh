@@ -79,8 +79,8 @@ pub fn call_tx_new(cid: &[u8], iv: [u8; NONCE_LEN], qsid: u64, pn: u64) -> Resul
 
 /// Monomorphized entry point for \`RxState::new\`.
 #[unsafe(no_mangle)]
-pub fn call_rx_new(cid: &[u8], iv: [u8; NONCE_LEN], qsid: u64) -> Result<RxState, Error> {
-    RxState::new(ConnectionId::new(cid)?, iv, qsid)
+pub fn call_rx_new(cid: &[u8], iv: [u8; NONCE_LEN], qsid: u64, initial_largest_pn: Option<u64>,) -> Result<RxState, Error> {
+    RxState::new(ConnectionId::new(cid)?, iv, qsid, initial_largest_pn)
 }
 
 /// Monomorphized entry point for \`TxState::set_largest_acked\`.

@@ -109,7 +109,7 @@ impl Conn {
             hp: KernelHeaderKey::new(&tx_keys.hp)?,
         };
         let rx = RxSide {
-            state: RxState::new(local_cid, rx_keys.iv, QUARTER_STREAM_ID).map_err(|_| EINVAL)?,
+            state: RxState::new(local_cid, rx_keys.iv, QUARTER_STREAM_ID, None).map_err(|_| EINVAL)?,
             key: KernelPacketKey::new(&rx_keys.key)?,
             hp: KernelHeaderKey::new(&rx_keys.hp)?,
         };

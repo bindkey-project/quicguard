@@ -131,13 +131,18 @@ impl RxState {
         local_cid: ConnectionId,
         iv: [u8; NONCE_LEN],
         quarter_stream_id: u64,
+        initial_largest_pn: Option<u64>,
     ) -> Result<Self, Error> {
         if quarter_stream_id > varint::MAX_VARINT {
             return Err(Error::Malformed);
         }
+        let replay = match initial_largest_pn {
+            Some(n) => ReplayWindow::resume(n)?,
+            None => ReplayWindow::new(),
+        };
         Ok(Self {
             local_cid,
-            replay: ReplayWindow::new(),
+            replay,
             iv,
             quarter_stream_id,
         })
@@ -526,7 +531,7 @@ mod tests {
         let (key, hp, iv) = test_keys()?;
         let cid = ConnectionId::new(&[0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08])?;
         let mut tx = TxState::new(cid, iv, 0, 1)?;
-        let mut rx = RxState::new(cid, iv, 0)?;
+        let mut rx = RxState::new(cid, iv, 0, None)?;
         // Minimal 20-byte IPv4 header stub + 8-byte ICMP payload
         let ip_pkt = [0x45u8; 28];
         let mut wire = [0u8; 128];
@@ -550,8 +555,8 @@ mod tests {
         let cid_a = ConnectionId::new(&[1, 2, 3, 4, 5, 6, 7, 8])?;
         let cid_b = ConnectionId::new(&[9, 9, 9, 9, 9, 9, 9, 9])?;
         let mut tx = TxState::new(cid_a, iv, 0, 10)?;
-        let mut rx_wrong_cid = RxState::new(cid_b, iv, 0)?;
-        let mut rx_ok = RxState::new(cid_a, iv, 0)?;
+        let mut rx_wrong_cid = RxState::new(cid_b, iv, 0, None)?;
+        let mut rx_ok = RxState::new(cid_a, iv, 0, None)?;
         let mut wire = [0u8; 128];
         let len = encapsulate(&mut tx, b"fake-ip-packet-data", &mut wire, &key, &hp)?;
         // Wrong CID rejected
@@ -575,7 +580,7 @@ mod tests {
         let (key, hp, iv) = test_keys()?;
         let cid = ConnectionId::new(&[0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80])?;
         let mut tx = TxState::new(cid, iv, 0, 1)?;
-        let mut rx = RxState::new(cid, iv, 0)?;
+        let mut rx = RxState::new(cid, iv, 0, None)?;
 
         let ip_pkt = [0x45u8; 28];
         let mut wire = [0u8; 128];
@@ -700,6 +705,50 @@ mod tests {
         assert_eq!(tx0.largest_acked, None);
         let _len = encapsulate(&mut tx0, &[0x45u8; 28], &mut wire, &key, &hp)?;
         assert_eq!(tx0.next_pn(), 1);
+        Ok(())
+    }
+    #[test]
+    fn rx_resume_decodes_truncated_pn_and_rejects_below_floor() -> Result<(), Error> {
+        let cid = ConnectionId::new(&[0xaa, 0xbb, 0xcc, 0xdd])?;
+        let (key, hp, iv) = test_keys()?;
+
+        // Bound check: MAX_PACKET_NUMBER is rejected.
+        assert_eq!(
+            RxState::new(cid, iv, 0, Some(MAX_PACKET_NUMBER)).err(),
+            Some(Error::Malformed)
+        );
+
+        // Sender resumes at PN 300 with largest_acked = 299 -> 1-byte truncated PN (0x2c).
+        let mut tx = TxState::new(cid, iv, 0, 300)?;
+        tx.set_largest_acked(299);
+
+        let ip_pkt = [0x45u8; 28];
+        let mut wire = [0u8; 128];
+        let len = encapsulate(&mut tx, &ip_pkt, &mut wire, &key, &hp)?;
+
+        // Fresh RxState (None) decodes 0x2c as PN 44 -> wrong nonce -> AuthFailed.
+        let mut wire_fresh = wire;
+        let mut rx_fresh = RxState::new(cid, iv, 0, None)?;
+        assert_eq!(
+            decapsulate(&mut rx_fresh, &mut wire_fresh[..len], &key, &hp),
+            Err(Error::Crypto(CryptoError::AuthFailed))
+        );
+
+        // Resumed RxState (Some(299)) decodes 0x2c as PN 300 -> succeeds.
+        let mut rx_resumed = RxState::new(cid, iv, 0, Some(299))?;
+        let res = decapsulate(&mut rx_resumed, &mut wire[..len], &key, &hp)?;
+        assert_eq!(res.event, Event::IpPacket(&ip_pkt));
+        assert_eq!(rx_resumed.largest_pn(), Some(300));
+
+        // Packet 301 also succeeds, and ACK covers 299..=301 only.
+        let len2 = encapsulate(&mut tx, &ip_pkt, &mut wire, &key, &hp)?;
+        let res2 = decapsulate(&mut rx_resumed, &mut wire[..len2], &key, &hp)?;
+        assert_eq!(res2.event, Event::IpPacket(&ip_pkt));
+        assert_eq!(rx_resumed.largest_pn(), Some(301));
+
+        let mut ack = [0u8; 16];
+        let ack_len = rx_resumed.encode_ack(0, &mut ack)?;
+        assert_eq!(&ack[..ack_len], &[0x02, 0x41, 0x2d, 0x00, 0x00, 0x02]);
         Ok(())
     }
 }
