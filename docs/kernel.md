@@ -124,8 +124,10 @@ impl TxState {
 /// our connection ID, replay window (largest received PN + bitmap), IV, quarter stream ID.
 pub struct RxState { /* … */ }
 impl RxState {
-    pub fn new(local_cid: ConnectionId, iv: [u8; NONCE_LEN], quarter_stream_id: u64, initial_largest_pn: Option<u64>,)
-        -> Result<Self, Error>;
+    /// `initial_largest_pn`: largest PN already authenticated before the kernel takes over the
+    /// connection (`None` for a new one). Every PN up to it is rejected as replayed.
+    pub fn new(local_cid: ConnectionId, iv: [u8; NONCE_LEN], quarter_stream_id: u64,
+               initial_largest_pn: Option<u64>) -> Result<Self, Error>;
     pub fn largest_pn(&self) -> Option<u64>;
     /// Writes an ACK frame (type 0x02) covering the received packets.
     pub fn encode_ack(&self, ack_delay: u64, out: &mut [u8]) -> Result<usize, Error>;
@@ -297,6 +299,7 @@ cargo build -p qg-engine --target x86_64-unknown-none
 | B4 | Replay window (sliding bitmap) and ACK frame generation | RFC 9000 §13.2, §19.3; RFC 6479 | ✅ Merged (`replay.rs`) |
 | B5 | Parse received ACK frames: return `largest_acked` for `set_largest_acked`, keep parsing after an ACK | RFC 9000 §19.3 | ✅ Merged (`engine.rs`: `DecapsulateResult`) |
 | B5.1 | `set_largest_acked` ignores ACKs for packet numbers never sent | RFC 9000 §13.1 | ✅ Merged (PR #45) |
+| B5.2 | `RxState::new` resumes from an already received packet number (handover from the daemon) | RFC 9000 §21.4 | ✅ Merged (PR #51) |
 
 Out of scope for now: loss detection and congestion control (RFC 9002), key update,
 connection migration. They come after the first end-to-end ping.
@@ -382,6 +385,11 @@ send and receive paths of the engine too.
 | A4.2b | One `Conn` kept in the module (`server` parameter selects the role), its address stored in `qg_priv` for the C side | ✅ Done |
 | A4.3 | Send path: `qg_xmit` encrypts through `qg_conn_encap` (Rust, called from C) before `udp_tunnel_xmit_skb` | ✅ Done |
 | A4.4 | Receive path: `qg_udp_rcv` decrypts in place through `qg_conn_decap` before `netif_rx` | ✅ Done, encrypted ping in CI, 0 RX drops |
+| N1 | Generic netlink family `quicguard` with a `GET_INFO` command | 🔜 In progress |
+| P0 | First iperf3 measurement against WireGuard | Planned |
+| N2 | `INSTALL_CONN`: keys, IVs, connection IDs, peer, packet numbers, stream ID | Planned, waits for the quinn handover prototype (D0) |
+| D1 | `qg-daemon`: handshake and CONNECT-IP, then `INSTALL_CONN` | Planned |
+| D2 | Frames between kernel and daemon, ACKs sent by the kernel, connection close | Planned |
 
 ## 7. Milestone and collaboration
 
