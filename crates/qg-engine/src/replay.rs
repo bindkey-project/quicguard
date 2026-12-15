@@ -3,6 +3,7 @@
 //! Sliding anti-replay window (RFC 6479) and QUIC ACK frame encoding (RFC 9000 §19.3).
 
 use super::error::Error;
+use super::pn::MAX_PACKET_NUMBER;
 use super::varint;
 
 const FRAME_ACK: u64 = 0x02;
@@ -27,6 +28,7 @@ const MAX_ACK_SCAN: u64 = 256;
 #[derive(Debug, Clone)]
 pub struct ReplayWindow {
     largest: Option<u64>,
+    floor: Option<u64>,
     bitmap: [u64; RING_WORDS],
 }
 
@@ -41,8 +43,27 @@ impl ReplayWindow {
     pub const fn new() -> Self {
         Self {
             largest: None,
+            floor: None,
             bitmap: [0u64; RING_WORDS],
         }
+    }
+
+    /// Creates a replay window resuming after an already-authenticated packet number `largest`.
+    ///
+    /// Every packet number `<= largest` is permanently rejected as replayed, while only
+    /// `largest` itself is marked in the bitmap so [`Self::encode_ack`] never acknowledges
+    /// packets that may not have arrived before handover (RFC 9000 §21.4).
+    pub fn resume(largest: u64) -> Result<Self, Error> {
+        if largest >= MAX_PACKET_NUMBER {
+            return Err(Error::Malformed);
+        }
+        let mut win = Self {
+            largest: Some(largest),
+            floor: Some(largest),
+            bitmap: [0u64; RING_WORDS],
+        };
+        win.set_bit(largest);
+        Ok(win)
     }
 
     /// Returns the largest authenticated packet number recorded so far.
@@ -54,6 +75,10 @@ impl ReplayWindow {
     ///
     /// Does not modify state: call [`Self::accept`] only after AEAD authentication succeeds.
     pub fn check(&self, pn: u64) -> Result<(), Error> {
+        if self.floor.is_some_and(|floor| pn <= floor) {
+            return Err(Error::Replayed);
+        }
+
         let Some(largest) = self.largest else {
             return Ok(());
         };
@@ -78,6 +103,10 @@ impl ReplayWindow {
     ///
     /// Must only called **after** AEAD authentication (`PacketKey::open`) has succeeded.
     pub fn accept(&mut self, pn: u64) {
+        if self.floor.is_some_and(|floor| pn <= floor) {
+            return;
+        }
+
         match self.largest {
             None => {
                 self.largest = Some(pn);
@@ -259,6 +288,38 @@ mod tests {
         //   0x01 (gap = 2 missing - 1 = 1 -> skips 6, 7)
         //   0x01 (range_len = 2 received - 1 = 1 -> 4..=5)
         assert_eq!(&buf[..len], &[0x02, 0x0a, 0x00, 0x01, 0x02, 0x01, 0x01]);
+        Ok(())
+    }
+    #[test]
+    fn resume_enforces_floor_and_ack_range() -> Result<(), Error> {
+        assert_eq!(
+            ReplayWindow::resume(MAX_PACKET_NUMBER).err(),
+            Some(Error::Malformed)
+        );
+
+        let mut win = ReplayWindow::resume(299)?;
+        assert_eq!(win.largest(), Some(299));
+
+        // Everything <= 299 is rejected as replayed.
+        assert_eq!(win.check(299), Err(Error::Replayed));
+        assert_eq!(win.check(298), Err(Error::Replayed));
+        assert_eq!(win.check(0), Err(Error::Replayed));
+
+        // 300 is accepted once, then rejected.
+        win.check(300)?;
+        win.accept(300);
+        assert_eq!(win.check(300), Err(Error::Replayed));
+
+        // Floor stays enforced after accepting 301.
+        win.check(301)?;
+        win.accept(301);
+        assert_eq!(win.check(299), Err(Error::Replayed));
+        assert_eq!(win.check(298), Err(Error::Replayed));
+
+        // ACK covers 299..=301 only (largest=301=0x412d, delay=0, count=0, first_range=2).
+        let mut ack = [0u8; 16];
+        let len = win.encode_ack(0, &mut ack)?;
+        assert_eq!(&ack[..len], &[0x02, 0x41, 0x2d, 0x00, 0x00, 0x02]);
         Ok(())
     }
 }
