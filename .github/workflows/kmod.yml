@@ -95,6 +95,13 @@ jobs:
             lab/vm/ssh.sh "$vm" 'genl ctrl list | grep -w "Name: quicguard"'
           done
 
+      # Call the GET_INFO handler for real, without root
+      - name: Query the module over netlink
+        run: |
+          for vm in client router server; do
+            lab/vm/ssh.sh "$vm" 'python3 -' < tests/kmod/nl_get_info.py
+          done
+
       # Tunnel addresses: client 10.99.0.1, server 10.99.0.2
       - name: Configure qg0
         run: |
