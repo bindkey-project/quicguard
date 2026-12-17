@@ -30,6 +30,9 @@ unsafe extern "C" {
     fn qg_netdev_destroy(dev: *mut bindings::net_device);
     fn qg_udp_create(port: u16, dev: *mut bindings::net_device, out: *mut *mut c_void) -> c_int;
     fn qg_udp_destroy(sock: *mut c_void);
+
+    fn qg_netlink_register() -> c_int;
+    fn qg_netlink_unregister();
 }
 
 const QG_PORT: u16 = 443;
@@ -108,9 +111,29 @@ unsafe impl Send for UdpSocket {}
 // SAFETY: `&UdpSocket` gives no access to the pointer.
 unsafe impl Sync for UdpSocket {}
 
+/// The generic netlink family; unregistered when dropped.
+struct Netlink;
+
+impl Netlink {
+    /// Registers the new family: from now on, userspace can send commands to the module.
+    fn new() -> Result<Self> {
+        // SAFETY: called only once, from the module `init`.
+        to_result(unsafe { qg_netlink_register() })?;
+        Ok(Netlink)
+    }
+}
+
+impl Drop for Netlink {
+    fn drop(&mut self) {
+        // SAFETY: a `Netlink` only exists if the family was registered by `new`.
+        unsafe { qg_netlink_unregister() };
+    }
+}
+
 struct QuicGuard {
-    // Fields are dropped in declaration order: stop receiving first, then remove qg0,
-    // then free the connection that both path use.
+    // Fields are dropped in declaration order: stop netlink commands first, then stop
+    // receiving, then remove qg0, then free the connection that both paths use.
+    _netlink: Netlink,
     _udp: UdpSocket,
     _netdev: NetDev,
     _conn: Pin<KBox<Conn>>,
@@ -129,6 +152,7 @@ impl kernel::Module for QuicGuard {
         let conn = Conn::new_test(is_server)?;
         let netdev = NetDev::new(peer_ip, peer_port, &conn)?;
         let udp = UdpSocket::new(QG_PORT, &netdev)?; // on error, `netdev` is dropped automatically
+        let netlink = Netlink::new()?;
 
         pr_info!(
             "loaded QuicGuard as {}, listening on UDP {}, peer {}.{}.{}.{}:{}\n",
@@ -142,6 +166,7 @@ impl kernel::Module for QuicGuard {
         );
 
         Ok(QuicGuard {
+            _netlink: netlink,
             _udp: udp,
             _netdev: netdev,
             _conn: conn,

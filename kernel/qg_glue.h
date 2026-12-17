@@ -38,4 +38,7 @@ int qg_packet_key_open(const struct qg_packet_key *pk, const u8 *nonce,
 		       u8 *packet, unsigned int len, unsigned int header_len,
 		       unsigned int *plain_len);
 
+int qg_netlink_register(void);
+void qg_netlink_unregister(void);
+
 #endif
